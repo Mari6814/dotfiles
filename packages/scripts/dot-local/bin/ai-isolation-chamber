@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [OPTIONS] [PATH ...]
+Usage: $(basename "$0") [OPTIONS] [PATH ...] [-- PODMAN_RUN_ARG ...]
 
 Run OpenCode in a rootless Podman container.
 
@@ -29,12 +29,17 @@ Options:
                   is incremental.
   --tag NAME      Tag for the image built from --containerfile
                   (default: chamber-<context-dir-name>).
+  --              Pass every remaining argument verbatim to podman run,
+                  before the image. Use this for extra volumes, networks,
+                  published ports, environment variables, and so on.
+                  Options and PATHs must come before --.
 
 Examples:
   $(basename "$0")
   $(basename "$0") ~/projects/myapp
   $(basename "$0") testtest/ myapp/ README.md
   $(basename "$0") --gpu ~/projects/myapp
+  $(basename "$0") ~/projects/myapp -- --publish 8080:8080 --network devnet
   $(basename "$0") --gpu --image intelligence-chamber ~/projects/intelligence
   $(basename "$0") --gpu \
       --containerfile ~/projects/intelligence/chamber/Containerfile \
@@ -44,6 +49,7 @@ EOF
 }
 
 PATHS=()
+PODMAN_ARGS=()
 GPU=0
 PERSISTENT=0
 DEFAULT_IMAGE="ghcr.io/anomalyco/opencode:2.3.2"
@@ -92,7 +98,7 @@ while (( $# > 0 )); do
       ;;
     --)
       shift
-      PATHS+=("$@")
+      PODMAN_ARGS=("$@")
       break
       ;;
     -*)
@@ -228,4 +234,5 @@ exec podman run -it \
   --env XDG_DATA_HOME=/home/opencode/.local/share \
   --env XDG_STATE_HOME=/home/opencode/.local/state \
   --workdir /workspace \
+  "${PODMAN_ARGS[@]}" \
   "$IMAGE"

@@ -20,15 +20,14 @@ Options:
                   (default ~/.local/state) instead of /tmp,
                   so it survives reboots and tmp cleanup.
   --image IMAGE   Podman image to run OpenCode from (default:
-                  ghcr.io/anomalyco/opencode:2.3.2). Can also be set
-                  via AI_ISOLATION_CHAMBER_IMAGE.
+                  ghcr.io/anomalyco/opencode:2.3.2). With --containerfile,
+                  IMAGE is also the tag given to the built image
+                  (default: chamber-<context-dir-name>).
   --containerfile=FILE
                   Build this Containerfile and run the resulting
                   image. The build context is the directory containing
                   the Containerfile. Layers are cached, so rebuilding
                   is incremental.
-  --tag NAME      Tag for the image built from --containerfile
-                  (default: chamber-<context-dir-name>).
   --              Pass every remaining argument verbatim to podman run,
                   before the image. Use this for extra volumes, networks,
                   published ports, environment variables, and so on.
@@ -43,7 +42,7 @@ Examples:
   $(basename "$0") --gpu --image intelligence-chamber ~/projects/intelligence
   $(basename "$0") --gpu \
       --containerfile ~/projects/intelligence/chamber/Containerfile \
-      --tag intelligence-chamber \
+      --image intelligence-chamber \
       ~/projects/intelligence
 EOF
 }
@@ -52,11 +51,9 @@ PATHS=()
 PODMAN_ARGS=()
 GPU=0
 PERSISTENT=0
-DEFAULT_IMAGE="ghcr.io/anomalyco/opencode:2.3.2"
-IMAGE="${AI_ISOLATION_CHAMBER_IMAGE:-$DEFAULT_IMAGE}"
+IMAGE="ghcr.io/anomalyco/opencode:2.3.2"
 IMAGE_EXPLICIT=0
 CONTAINERFILE=""
-TAG=""
 while (( $# > 0 )); do
   case "$1" in
     -h|--help)
@@ -88,14 +85,6 @@ while (( $# > 0 )); do
       CONTAINERFILE="$2"
       shift 2
       ;;
-    --tag)
-      if [[ -z "${2:-}" ]]; then
-        echo "Error: --tag requires a value" >&2
-        exit 1
-      fi
-      TAG="$2"
-      shift 2
-      ;;
     --)
       shift
       PODMAN_ARGS=("$@")
@@ -112,16 +101,6 @@ while (( $# > 0 )); do
       ;;
   esac
 done
-
-if [[ -n "$TAG" && -z "$CONTAINERFILE" ]]; then
-  echo "Error: --tag requires --containerfile" >&2
-  exit 1
-fi
-
-if (( IMAGE_EXPLICIT )) && [[ -n "$CONTAINERFILE" ]]; then
-  echo "Error: --image and --containerfile are mutually exclusive" >&2
-  exit 1
-fi
 
 if (( PERSISTENT )); then
   SESSION_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/ai-isolation-chamber"
@@ -211,16 +190,15 @@ if [[ -n "$CONTAINERFILE" ]]; then
   fi
   CONTAINERFILE="$(realpath -e -- "$CONTAINERFILE")"
   CONTEXT_DIR="$(dirname -- "$CONTAINERFILE")"
-  if [[ -z "$TAG" ]]; then
-    TAG="chamber-$(basename -- "$CONTEXT_DIR" \
+  if (( ! IMAGE_EXPLICIT )); then
+    IMAGE="chamber-$(basename -- "$CONTEXT_DIR" \
       | sed 's/[^A-Za-z0-9._-]/-/g' | tr '[:upper:]' '[:lower:]' | cut -c1-32)"
-    if [[ -z "${TAG#chamber-}" || "${TAG#chamber-}" == "." || "${TAG#chamber-}" == ".." ]]; then
-      TAG="chamber"
+    if [[ -z "${IMAGE#chamber-}" || "${IMAGE#chamber-}" == "." || "${IMAGE#chamber-}" == ".." ]]; then
+      IMAGE="chamber"
     fi
   fi
-  echo "Building image: $TAG"
-  podman build -f "$CONTAINERFILE" -t "$TAG" "$CONTEXT_DIR"
-  IMAGE="$TAG"
+  echo "Building image: $IMAGE"
+  podman build -f "$CONTAINERFILE" -t "$IMAGE" "$CONTEXT_DIR"
 fi
 
 echo "Image: $IMAGE"

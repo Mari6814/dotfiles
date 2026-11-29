@@ -76,6 +76,15 @@ aalias ll='ls -al' # List all files *with details*, including dotfiles
 aalias la='ls -A' # List all file *names* except . and .., including dotfiles
 aalias l='ls -CF' # shorthand for ls
 
+cd() {
+    # Change to the file's containing directory when given a file
+    if [[ $# -eq 1 && $1 != - && -f $1 ]]; then
+        builtin cd -- "$(dirname -- "$1")"
+    else
+        builtin cd "$@"
+    fi
+}
+
 md() {
     # Create a directory and move into it
     mkdir -p "$@" && cd "$@";

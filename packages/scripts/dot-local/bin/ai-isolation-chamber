@@ -1,9 +1,15 @@
 #!/bin/bash
 set -euo pipefail
 
+# Single source of truth for the OpenCode image used by default and by
+# --add-opencode. Bump this tag to upgrade OpenCode.
+OPENCODE_IMAGE="ghcr.io/anomalyco/opencode:2.3.2"
+
 usage() {
+  local prog
+  prog="$(basename "$0")"
   cat <<EOF
-Usage: $(basename "$0") [OPTIONS] [PATH ...] [-- PODMAN_RUN_ARG ...]
+Usage: $prog [OPTIONS] [PATH ...] [-- PODMAN_RUN_ARG ...]
 
 Run OpenCode in a rootless Podman container.
 
@@ -20,30 +26,35 @@ Options:
                   (default ~/.local/state) instead of /tmp,
                   so it survives reboots and tmp cleanup.
   --image IMAGE   Podman image to run OpenCode from (default:
-                  ghcr.io/anomalyco/opencode:2.3.2). With --containerfile,
-                  IMAGE is also the tag given to the built image
-                  (default: chamber-<context-dir-name>).
+                  $OPENCODE_IMAGE). With --add-opencode,
+                  IMAGE is the base image to copy OpenCode into. With
+                  --containerfile, IMAGE is also the tag given to the
+                  built image (default: chamber-<context-dir-name>).
   --containerfile=FILE
                   Build this Containerfile and run the resulting
                   image. The build context is the directory containing
                   the Containerfile. Layers are cached, so rebuilding
                   is incremental.
+  --add-opencode  Build a temporary image from --image, copy OpenCode
+                  into it from the default OpenCode image, and run that.
+                  Useful for adding OpenCode to another image (for
+                  example the Astral UV image). The base image must
+                  provide /bin/sh. Requires --image and is mutually
+                  exclusive with --containerfile.
   --              Pass every remaining argument verbatim to podman run,
                   before the image. Use this for extra volumes, networks,
                   published ports, environment variables, and so on.
                   Options and PATHs must come before --.
 
 Examples:
-  $(basename "$0")
-  $(basename "$0") ~/projects/myapp
-  $(basename "$0") testtest/ myapp/ README.md
-  $(basename "$0") --gpu ~/projects/myapp
-  $(basename "$0") ~/projects/myapp -- --publish 8080:8080 --network devnet
-  $(basename "$0") --gpu --image intelligence-chamber ~/projects/intelligence
-  $(basename "$0") --gpu \
-      --containerfile ~/projects/intelligence/chamber/Containerfile \
-      --image intelligence-chamber \
-      ~/projects/intelligence
+  $prog
+  $prog ~/projects/myapp
+  $prog testtest/ myapp/ README.md
+  $prog --gpu ~/projects/myapp
+  $prog ~/projects/myapp -- --publish 8080:8080 --network devnet
+  $prog --gpu --image intelligence-chamber ~/projects/intelligence
+  $prog --image ghcr.io/astral-sh/uv:python3.13-bookworm-slim --add-opencode ~/projects/myapp
+  $prog --gpu --containerfile ~/projects/intelligence/chamber/Containerfile --image intelligence-chamber ~/projects/intelligence
 EOF
 }
 
@@ -51,9 +62,10 @@ PATHS=()
 PODMAN_ARGS=()
 GPU=0
 PERSISTENT=0
-IMAGE="ghcr.io/anomalyco/opencode:2.3.2"
+IMAGE="$OPENCODE_IMAGE"
 IMAGE_EXPLICIT=0
 CONTAINERFILE=""
+ADD_OPENCODE=0
 while (( $# > 0 )); do
   case "$1" in
     -h|--help)
@@ -85,6 +97,10 @@ while (( $# > 0 )); do
       CONTAINERFILE="$2"
       shift 2
       ;;
+    --add-opencode)
+      ADD_OPENCODE=1
+      shift
+      ;;
     --)
       shift
       PODMAN_ARGS=("$@")
@@ -101,6 +117,21 @@ while (( $# > 0 )); do
       ;;
   esac
 done
+
+if (( ADD_OPENCODE )) && [[ -n "$CONTAINERFILE" ]]; then
+  echo "Error: --add-opencode and --containerfile are mutually exclusive" >&2
+  exit 1
+fi
+
+if (( ADD_OPENCODE )) && (( ! IMAGE_EXPLICIT )); then
+  echo "Error: --add-opencode requires --image" >&2
+  exit 1
+fi
+
+if (( ADD_OPENCODE )) && [[ ! "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]]; then
+  echo "Error: invalid image reference: $IMAGE" >&2
+  exit 1
+fi
 
 if (( PERSISTENT )); then
   SESSION_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/ai-isolation-chamber"
@@ -199,6 +230,43 @@ if [[ -n "$CONTAINERFILE" ]]; then
   fi
   echo "Building image: $IMAGE"
   podman build -f "$CONTAINERFILE" -t "$IMAGE" "$CONTEXT_DIR"
+elif (( ADD_OPENCODE )); then
+  BASE_IMAGE="$IMAGE"
+  OVERLAY_DIR="$SESSION_DIR/overlay"
+  mkdir -p -- "$OVERLAY_DIR"
+  OVERLAY_SLUG="$(printf '%s' "${BASE_IMAGE##*/}" \
+    | tr '[:upper:]' '[:lower:]' \
+    | sed -e 's/[^a-z0-9]\+/-/g' -e 's/^-//' -e 's/-$//' \
+    | cut -c1-48)"
+  if [[ -z "$OVERLAY_SLUG" ]]; then
+    OVERLAY_SLUG="base"
+  fi
+  OVERLAY_HASH="$(printf '%s' "$BASE_IMAGE" | sha256sum | cut -c1-8)"
+  IMAGE="chamber-overlay-${OVERLAY_SLUG}-${OVERLAY_HASH}"
+
+  OVERLAY_TEMPLATE="$(cat <<'EOF'
+FROM @OPENCODE_IMAGE@ AS opencode
+FROM @BASE_IMAGE@
+# OpenCode is musl-linked. Keep its runtime out of the base image's system
+# library paths and point the musl loader at the private directory instead.
+COPY --from=opencode /lib/ld-musl-x86_64.so.1 /lib/ld-musl-x86_64.so.1
+COPY --from=opencode /usr/lib/libstdc++.so.6* /usr/local/lib/opencode-musl/
+COPY --from=opencode /usr/lib/libgcc_s.so.1 /usr/local/lib/opencode-musl/
+COPY --from=opencode /usr/lib/libpcre2-8.so.0 /usr/local/lib/opencode-musl/
+COPY --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
+COPY --from=opencode /usr/bin/rg /usr/local/bin/rg
+RUN ln -sfn opencode /usr/local/bin/opencode2 && \
+    printf '%s\n' '/usr/local/lib/opencode-musl' >> /etc/ld-musl-x86_64.path
+ENTRYPOINT ["opencode"]
+EOF
+)"
+  OVERLAY_TEMPLATE="${OVERLAY_TEMPLATE//@OPENCODE_IMAGE@/$OPENCODE_IMAGE}"
+  OVERLAY_TEMPLATE="${OVERLAY_TEMPLATE//@BASE_IMAGE@/$BASE_IMAGE}"
+  OVERLAY_CONTAINERFILE="$OVERLAY_DIR/Containerfile"
+  printf '%s\n' "$OVERLAY_TEMPLATE" > "$OVERLAY_CONTAINERFILE"
+
+  echo "Building image: $IMAGE (base: $BASE_IMAGE)"
+  podman build -f "$OVERLAY_CONTAINERFILE" -t "$IMAGE" "$OVERLAY_DIR"
 fi
 
 echo "Image: $IMAGE"

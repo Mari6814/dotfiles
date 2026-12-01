@@ -4,6 +4,8 @@ export SOURCED="$BASH_SOURCE@`date +%H%m%S`:$SOURCED"
 # Default to `vim`, but if nvim is installed, it will later override this with `nvim`
 export EDITOR=vim
 
+set -o vi
+
 # append to the history file, don't overwrite it
 shopt -s histappend
 

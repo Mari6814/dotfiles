@@ -92,6 +92,22 @@ end
 vim.opt.rtp:prepend(lazypath)
 
 require("lazy").setup({
+    -- local working copy: the agent types into the same buffer you edit
+    -- (a dir spec, not a repo URL: edits in that checkout are live;
+    -- loaded lazily the first time one of its commands is used)
+    {
+        dir = "/home/marian/projects/agent-type-with-me/nvim-plugin/agent-type-with-me",
+        name = "agent-type-with-me",
+        cmd = {
+            "AgentTypeStart",
+            "AgentTypeStop",
+            "AgentTypeMode",
+            "AgentTypeStatus",
+            "AgentTypeAnswer",
+            "AgentTypeAsk",
+            "AgentTypeDebug",
+        },
+    },
     { "shortcuts/no-neck-pain.nvim", commit = "55f69b7ff536303dcd37460d7cbced9691b3f0a2" },
     { 'nvim-treesitter/nvim-treesitter', commit = "cf12346a3414fa1b06af75c79faebe7f76df080a" }, -- last commit of the legacy master branch; main is a breaking rewrite
     -- $ sudo apt install ripgrep fd-find
@@ -166,12 +182,6 @@ require("lazy").setup({
         keys = {
             { "-", "<CMD>Oil<CR>", { desc = "Open parent directory" } },
         },
-    },
-    {
-        url = "git@github.com:Mari6814/nvim-ctags-navigate.git",
-        keys = { "<C-]>" },
-        cmd = { "Ctags", "CtagsReferences", "CtagsNavigate", "CtagsGenerate" },
-        opts = {},
     },
 })
 

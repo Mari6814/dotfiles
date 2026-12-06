@@ -9,9 +9,9 @@ usage() {
   local prog
   prog="$(basename "$0")"
   cat <<EOF
-Usage: $prog [OPTIONS] [PATH ...] [-- PODMAN_RUN_ARG ...]
+Usage: $prog [OPTIONS] [PATH ...] [-- DOCKER_RUN_ARG ...]
 
-Run OpenCode in a rootless Podman container.
+Run OpenCode in a Docker container.
 
 Arguments:
   PATH            Existing directories or files to mount under
@@ -20,12 +20,17 @@ Arguments:
 
 Options:
   -h, --help      Show this help message and exit.
-  --gpu           Expose the host GPU to the container via CDI
-                  (adds --device nvidia.com/gpu=all to podman run).
+  --gpu           Expose the host GPU to the container
+                  (adds --gpus all to docker run).
+  --docker-socket Mount the host Docker socket into the container at the
+                  same path. The socket is taken from DOCKER_HOST when it
+                  is a unix:// URI, otherwise from /var/run/docker.sock.
+                  Grants the container full control of the host Docker
+                  daemon.
   --persistent    Store session state under XDG_STATE_HOME
                   (default ~/.local/state) instead of /tmp,
                   so it survives reboots and tmp cleanup.
-  --image IMAGE   Podman image to run OpenCode from (default:
+  --image IMAGE   Docker image to run OpenCode from (default:
                   $OPENCODE_IMAGE). With --add-opencode,
                   IMAGE is the base image to copy OpenCode into. With
                   --containerfile, IMAGE is also the tag given to the
@@ -41,7 +46,7 @@ Options:
                   example the Astral UV image). The base image must
                   provide /bin/sh. Requires --image and is mutually
                   exclusive with --containerfile.
-  --              Pass every remaining argument verbatim to podman run,
+  --              Pass every remaining argument verbatim to docker run,
                   before the image. Use this for extra volumes, networks,
                   published ports, environment variables, and so on.
                   Options and PATHs must come before --.
@@ -51,6 +56,7 @@ Examples:
   $prog ~/projects/myapp
   $prog testtest/ myapp/ README.md
   $prog --gpu ~/projects/myapp
+  $prog --docker-socket ~/projects/myapp
   $prog ~/projects/myapp -- --publish 8080:8080 --network devnet
   $prog --gpu --image intelligence-chamber ~/projects/intelligence
   $prog --image ghcr.io/astral-sh/uv:python3.13-bookworm-slim --add-opencode ~/projects/myapp
@@ -59,8 +65,9 @@ EOF
 }
 
 PATHS=()
-PODMAN_ARGS=()
+DOCKER_RUN_ARGS=()
 GPU=0
+DOCKER_SOCKET=0
 PERSISTENT=0
 IMAGE="$OPENCODE_IMAGE"
 IMAGE_EXPLICIT=0
@@ -74,6 +81,10 @@ while (( $# > 0 )); do
       ;;
     --gpu)
       GPU=1
+      shift
+      ;;
+    --docker-socket)
+      DOCKER_SOCKET=1
       shift
       ;;
     --persistent)
@@ -103,7 +114,7 @@ while (( $# > 0 )); do
       ;;
     --)
       shift
-      PODMAN_ARGS=("$@")
+      DOCKER_RUN_ARGS=("$@")
       break
       ;;
     -*)
@@ -131,6 +142,20 @@ fi
 if (( ADD_OPENCODE )) && [[ ! "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]]; then
   echo "Error: invalid image reference: $IMAGE" >&2
   exit 1
+fi
+
+DOCKER_SOCKET_PATH=""
+if (( DOCKER_SOCKET )); then
+  DOCKER_HOST_URI="${DOCKER_HOST:-unix:///var/run/docker.sock}"
+  if [[ "$DOCKER_HOST_URI" != unix://* ]]; then
+    echo "Error: --docker-socket requires a unix:// DOCKER_HOST (got: $DOCKER_HOST_URI)" >&2
+    exit 1
+  fi
+  DOCKER_SOCKET_PATH="${DOCKER_HOST_URI#unix://}"
+  if [[ ! -S "$DOCKER_SOCKET_PATH" ]]; then
+    echo "Error: Docker socket not found: $DOCKER_SOCKET_PATH" >&2
+    exit 1
+  fi
 fi
 
 if (( PERSISTENT )); then
@@ -211,7 +236,19 @@ echo "Container home: $SESSION_DIR/home"
 
 GPU_FLAGS=()
 if (( GPU )); then
-  GPU_FLAGS=(--device nvidia.com/gpu=all)
+  GPU_FLAGS=(--gpus all)
+fi
+
+DOCKER_FLAGS=()
+if (( DOCKER_SOCKET )); then
+  DOCKER_FLAGS=(--volume "$DOCKER_SOCKET_PATH:$DOCKER_SOCKET_PATH")
+  # The container runs as the host user, which is usually not the socket's
+  # group. Add the socket's group so the mounted socket stays usable.
+  DOCKER_FLAGS+=(--group-add "$(stat -c '%g' -- "$DOCKER_SOCKET_PATH")")
+  if [[ "$DOCKER_SOCKET_PATH" != /var/run/docker.sock ]]; then
+    DOCKER_FLAGS+=(--env "DOCKER_HOST=unix://$DOCKER_SOCKET_PATH")
+  fi
+  echo "Docker socket: $DOCKER_SOCKET_PATH"
 fi
 
 if [[ -n "$CONTAINERFILE" ]]; then
@@ -229,7 +266,7 @@ if [[ -n "$CONTAINERFILE" ]]; then
     fi
   fi
   echo "Building image: $IMAGE"
-  podman build -f "$CONTAINERFILE" -t "$IMAGE" "$CONTEXT_DIR"
+  docker build -f "$CONTAINERFILE" -t "$IMAGE" "$CONTEXT_DIR"
 elif (( ADD_OPENCODE )); then
   BASE_IMAGE="$IMAGE"
   OVERLAY_DIR="$SESSION_DIR/overlay"
@@ -266,19 +303,23 @@ EOF
   printf '%s\n' "$OVERLAY_TEMPLATE" > "$OVERLAY_CONTAINERFILE"
 
   echo "Building image: $IMAGE (base: $BASE_IMAGE)"
-  podman build -f "$OVERLAY_CONTAINERFILE" -t "$IMAGE" "$OVERLAY_DIR"
+  docker build -f "$OVERLAY_CONTAINERFILE" -t "$IMAGE" "$OVERLAY_DIR"
 fi
 
 echo "Image: $IMAGE"
 
-exec podman run -it \
-  --userns=keep-id \
+# Docker has no keep-id equivalent; run as the host user so that files
+# written to the mounted workspace keep their host ownership. Podman's
+# --userns=keep-id did this implicitly for root images.
+exec docker run -it \
+  --user "$(id -u):$(id -g)" \
   "${GPU_FLAGS[@]}" \
+  "${DOCKER_FLAGS[@]}" \
   "${VOLUMES[@]}" \
   --env HOME=/home/opencode \
   --env XDG_CONFIG_HOME=/home/opencode/.config \
   --env XDG_DATA_HOME=/home/opencode/.local/share \
   --env XDG_STATE_HOME=/home/opencode/.local/state \
   --workdir /workspace \
-  "${PODMAN_ARGS[@]}" \
+  "${DOCKER_RUN_ARGS[@]}" \
   "$IMAGE"

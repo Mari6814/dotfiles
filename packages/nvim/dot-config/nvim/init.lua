@@ -166,12 +166,13 @@ require("lazy").setup({
             { "-", "<CMD>Oil<CR>", { desc = "Open parent directory" } },
         },
     },
-    {
-        url = "git@github.com:Mari6814/nvim-ctags-navigate.git",
-        keys = { "<C-]>" },
-        cmd = { "Ctags", "CtagsReferences", "CtagsNavigate", "CtagsGenerate" },
-        opts = {},
-    },
+    { "Mari6814/agent-type-with-me", cmd = { "AgentType", "AgentTypeStop" } },
+    --- {
+    ---     url = "git@github.com:Mari6814/nvim-ctags-navigate.git",
+    ---     keys = { "<C-]>" },
+    ---     cmd = { "Ctags", "CtagsReferences", "CtagsNavigate", "CtagsGenerate" },
+    ---     opts = {},
+    --- },
 })
 
 --- $ npm i -g pyright

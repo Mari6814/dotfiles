@@ -198,6 +198,9 @@ emit_records() {
     awk -F '\t' -v sep="$FIELD_SEP" '
         /^!/ { next }
         NF < 4 { next }
+        # Names without a letter or digit ("(", "{", "_", ...) come from
+        # object keys in minified bundles, not navigable symbols.
+        $1 !~ /[A-Za-z0-9]/ { next }
         {
             line = $3
             sub(/;"$/, "", line)
@@ -330,15 +333,15 @@ print_record() {
 }
 
 # Non-interactive mode: filter the index with fzf's own matcher, then print
-# every match. --nth=1 limits matching to the symbol name, just like the
-# picker. --tiebreak=index prefers the tags file's sorted order on ties.
+# every match. Matching runs on FILE/SYMBOL, just like the picker.
+# --tiebreak=index prefers the tags file's sorted order on ties.
 print_matches() {
     local index=$1 query=$2 action=$3 root=$4
     local name kind scope file line status=0
 
     emit_records "$index" |
-        fzf --filter="$query" --delimiter="$FIELD_SEP" --nth=1 \
-            --tiebreak=index |
+        fzf --filter="$query" --delimiter="$FIELD_SEP" --with-nth='{4}/{1}' \
+            --scheme=path --tiebreak=index |
         while IFS=$FIELD_SEP read -r name kind scope file line; do
             print_record "$action" "$root" "$name" "$file" "$line" || exit 1
         done || status=$?
@@ -540,10 +543,13 @@ done
 self=$(self_path)
 self_q=$(printf '%q' "$self")
 
+# Show and match FILE/SYMBOL so a query like "models/user/save" narrows a
+# symbol by where it is defined. The record itself is unchanged: {4} and {5}
+# still refer to FILE and LINE.
 fzf_args=(
     --delimiter="$FIELD_SEP"
-    --with-nth=1
-    --nth=1
+    --with-nth='{4}/{1}'
+    --scheme=path
     --query="$query"
     --prompt='symbol> '
     --reverse

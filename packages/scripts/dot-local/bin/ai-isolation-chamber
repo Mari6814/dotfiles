@@ -14,13 +14,15 @@ Run OpenCode in a Podman container.
 Arguments:
   PATH            Existing directories or files to mount under
                   /workspace/<basename>.
-                  If omitted, a random temporary workspace is used.
+                  If omitted, the current directory is used.
 
 Options:
   -h, --help      Show this help message and exit.
   --gpu           Expose the host GPU to the container
                   (adds --device nvidia.com/gpu=all to podman run;
                   requires a host CDI spec providing that device).
+  --force         Allow the implicit current directory to be the home
+                  directory or one of its parents.
   --temp, --temporary
                   Store session state under /tmp instead of
                   XDG_STATE_HOME (default ~/.local/state).
@@ -60,6 +62,7 @@ EOF
 PATHS=()
 PODMAN_RUN_ARGS=()
 GPU=0
+FORCE=0
 TEMPORARY=0
 IMAGE="$OPENCODE_IMAGE"
 IMAGE_EXPLICIT=0
@@ -73,6 +76,10 @@ while (( $# > 0 )); do
       ;;
     --gpu)
       GPU=1
+      shift
+      ;;
+    --force)
+      FORCE=1
       shift
       ;;
     --temp|--temporary)
@@ -132,6 +139,19 @@ if (( ADD_OPENCODE )) && [[ ! "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]]; th
   exit 1
 fi
 
+if (( ${#PATHS[@]} == 0 )); then
+  PATHS=("$PWD")
+  if (( ! FORCE )); then
+    PWD_RESOLVED="$(realpath -e -- "$PWD")"
+    HOME_RESOLVED="$(realpath -e -- "$HOME")"
+    GUARD_PATH="${PWD_RESOLVED%/}"
+    if [[ "$HOME_RESOLVED" == "$GUARD_PATH" || "$HOME_RESOLVED" == "$GUARD_PATH"/* ]]; then
+      echo "Error: refusing to mount $PWD_RESOLVED because it contains the home directory; pass --force to override" >&2
+      exit 1
+    fi
+  fi
+fi
+
 if (( TEMPORARY )); then
   SESSION_ROOT="${TMPDIR:-/tmp}/ai-isolation-chamber"
 else
@@ -177,19 +197,14 @@ for path in "${PATHS[@]}"; do
   RESOLVED+=("$resolved")
 done
 
-if (( ${#RESOLVED[@]} == 0 )); then
-  SESSION_DIR="$(mktemp -d "$SESSION_ROOT/session-XXXXXX")"
-  MOUNTS=()
-else
-  mapfile -d '' -t MOUNTS < <(printf '%s\0' "${RESOLVED[@]}" | LC_ALL=C sort -z)
-  HASH="$(printf '%s\0' "${MOUNTS[@]}" | sha256sum | cut -c1-12)"
-  SLUG="$(basename -- "${MOUNTS[0]}" | sed 's/[^A-Za-z0-9._-]/-/g' | cut -c1-32)"
-  if [[ -z "$SLUG" || "$SLUG" == "." || "$SLUG" == ".." ]]; then
-    SLUG="session"
-  fi
-  SESSION_DIR="$SESSION_ROOT/${SLUG}-${HASH}"
-  mkdir -p -- "$SESSION_DIR"
+mapfile -d '' -t MOUNTS < <(printf '%s\0' "${RESOLVED[@]}" | LC_ALL=C sort -z)
+HASH="$(printf '%s\0' "${MOUNTS[@]}" | sha256sum | cut -c1-12)"
+SLUG="$(basename -- "${MOUNTS[0]}" | sed 's/[^A-Za-z0-9._-]/-/g' | cut -c1-32)"
+if [[ -z "$SLUG" || "$SLUG" == "." || "$SLUG" == ".." ]]; then
+  SLUG="session"
 fi
+SESSION_DIR="$SESSION_ROOT/${SLUG}-${HASH}"
+mkdir -p -- "$SESSION_DIR"
 
 chmod 700 -- "$SESSION_DIR"
 mkdir -p -- "$SESSION_DIR/workspace" "$SESSION_DIR/home"

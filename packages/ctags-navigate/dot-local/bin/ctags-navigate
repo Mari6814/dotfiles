@@ -1,45 +1,37 @@
 #!/usr/bin/env bash
 # ctags-navigate - pick a symbol from the current project and open or print
-# its location.
+# its location, or serve the ctags index to editor integrations.
 #
-# Builds an ad-hoc ctags index for the current Git root (or the current
-# directory outside Git) in /tmp, lets fzf pick a symbol, and opens it in
-# $EDITOR or prints its location. Nothing is written into the project.
+# Only Git work trees are indexed. The index lives in
+# /tmp/ctags-navigate-<uid>/<workspace-hash>/ and is built from one ctags part per
+# directory. Unchanged directory parts are reused; the master tags file is
+# assembled by concatenating the current parts and sorting them.
 #
 # The ctags-navigate package binds C-x C-t in Bash. The tmux fragment sends
 # that key to the current pane.
-#
-# The index is cached under /tmp/ctags-navigate/<cache-key>.tags.
-# Rebuild it with --rebuild.
 
 set -euo pipefail
 
 PROG=${0##*/}
-STATE_DIR=/tmp/ctags-navigate
-CACHE_VERSION=2
-MAX_DEPTH=5
+STATE_DIR=${CTAGS_NAVIGATE_STATE_DIR:-/tmp/ctags-navigate-$UID}
+CACHE_VERSION=4
 # Unit separator: fzf's and read's default tab handling would collapse empty
 # fields (scope is often empty), shifting the following columns.
 FIELD_SEP=$'\x1f'
+TAB=$'\t'
 # Universal Ctags executable. Override when the first `ctags` on PATH is a
 # different implementation (e.g. BSD ctags in /usr/bin on macOS).
 CTAGS=${CTAGS_NAVIGATE_CTAGS:-ctags}
+GIT=${CTAGS_NAVIGATE_GIT:-git}
+LOCK_TIMEOUT=${CTAGS_NAVIGATE_LOCK_TIMEOUT:-60}
+MAX_ALL_SYMBOLS=${CTAGS_NAVIGATE_MAX_ALL_SYMBOLS:-5000}
 
-# Directory names skipped outside Git. Inside Git, `git ls-files` applies the
-# repository's ignore rules instead. Outside Git, `vendor` is handled
-# separately: only Composer-generated vendor directories are skipped.
-DEFAULT_EXCLUDES=(
-    .git .hg .svn
-    node_modules
-    build dist target
-    .venv venv
-    __pycache__ .mypy_cache .pytest_cache .ruff_cache .tox
-    .next .nuxt .svelte-kit coverage
-    .idea .vscode
-    .gradle
-    Pods DerivedData
-    .terraform
-)
+if [[ $STATE_DIR != /* ]]; then
+    STATE_DIR=$PWD/$STATE_DIR
+fi
+while [[ $STATE_DIR == */ && $STATE_DIR != / ]]; do
+    STATE_DIR=${STATE_DIR%/}
+done
 
 usage() {
     cat <<EOF
@@ -48,13 +40,11 @@ Usage: $PROG [OPTIONS] [QUERY...]
 Pick a symbol from the current project and open it in \$EDITOR, or print its
 location.
 
-The tags index is built once per project root and cached in
-/tmp/ctags-navigate. Inside a Git repository it contains tracked and untracked
-(non-ignored) files. Outside Git the current directory is used as the root and
-traversal stops after $MAX_DEPTH directory levels. Nested Git repositories
-are never crawled: their symbols belong to their own index. Generated
-directories such as node_modules, .venv, and Composer vendor directories are
-skipped.
+Only Git work trees are supported. The index is cached under
+\$CTAGS_NAVIGATE_STATE_DIR (default /tmp/ctags-navigate-$UID) and contains tracked
+and untracked (non-ignored) files. Git's ignore rules decide what belongs to
+the project. Nested repositories are not crawled: their symbols belong to
+their own index.
 
 By default, pressing Enter in the picker opens the selection in \$EDITOR.
 Passing --format makes Enter print it instead. --non-interactive skips the
@@ -72,21 +62,58 @@ Options:
   -h, --help       Show this help message and exit.
   -r, --rebuild    Rebuild the cached index before searching.
       --format FMT Output format: full (FILE:LINE), path, filename, dirname,
-                   or symbol. With the picker, prints the selection instead
-                   of opening it.
-  -a, --absolute   Print absolute paths.
+                   or symbol. With the picker or --non-interactive, prints
+                   the selection instead of opening it.
+  -a, --absolute   Print absolute paths in picker output.
   -o, --open       Open the selected symbol in \$EDITOR at its line.
       --non-interactive
-                   Skip the picker and print every matching location.
+                   Skip the picker and print every matching location
+                   (requires fzf).
       --actions SPEC
                    Internal: comma-separated KEY=ACTION list for fzf.
-      --raw        Print ACTION<US>PATH<US>LINE<US>SYMBOL<US>ROOT for shell integrations.
-      --root       Print the resolved root and index path, then exit.
+      --raw        Picker only: print
+                   ACTION<US>PATH<US>LINE<US>SYMBOL<US>ROOT.
+      --root       Print the resolved Git root, then exit.
       --preview FILE LINE
                    Internal: render the fzf preview for FILE at LINE.
+      --ensure-index
+                   Build or update the index, then print the master tags path.
+      --tags-path  Print the master tags path without building it.
+      --declarations
+                   Print declaration records for the query (or all symbols).
+      --references Print reference records for the query (or all symbols).
+      --navigate   Print declarations and references for the query.
+      --complete   Print symbol names matching the query as a prefix.
+
+Machine records are TYPE<US>PATH<US>LINE<US>COL<US>TEXT<US>ROOT.
+<US> is the unit separator (0x1f). TYPE is D for declarations or R for
+references. TEXT is the tag name for D records and the matched word for R
+records. Declarations use column 1 because ctags does not store a column.
+References are textual word matches from git grep, not semantic references.
+Machine modes always print absolute PATH and ROOT values; --absolute only
+affects the picker and --non-interactive. --navigate prints every D record
+before the first R record.
+
+Query matching: --declarations matches the exact tag name, --references
+matches whole words in file text, --complete matches a name prefix, and the
+picker/--non-interactive use fzf's fuzzy matching against FILE/SYMBOL. An
+empty query means all symbols, except for --complete where it lists every
+name. Query modes exit 0 even when nothing matches.
+
+Environment:
+  CTAGS_NAVIGATE_STATE_DIR       Cache directory
+                                (default /tmp/ctags-navigate-$UID).
+  CTAGS_NAVIGATE_CTAGS           ctags executable (default ctags).
+  CTAGS_NAVIGATE_GIT             git executable (default git).
+  CTAGS_NAVIGATE_LOCK_TIMEOUT    Seconds to wait for the index lock (default 60).
+  CTAGS_NAVIGATE_MAX_ALL_SYMBOLS Cap for an all-symbol reference search
+                                (default 5000).
 
 Positional arguments are joined into the fzf query, or used to filter matches
-with --non-interactive.
+with --non-interactive. Machine modes accept at most one positional query.
+
+Exit status: 0 for success (including no matches and picker cancel), 1 for a
+runtime or configuration error, 2 for invalid usage.
 EOF
 }
 
@@ -95,100 +122,507 @@ die() {
     exit 1
 }
 
-# Absolute Git root, or the physical current directory when not in Git.
+usage_die() {
+    printf '%s: %s\n' "$PROG" "$*" >&2
+    exit 2
+}
+
+validate_environment() {
+    case $LOCK_TIMEOUT in
+    '' | *[!0-9]*) die "CTAGS_NAVIGATE_LOCK_TIMEOUT must be a non-negative integer" ;;
+    esac
+    case $MAX_ALL_SYMBOLS in
+    '' | *[!0-9]*) die "CTAGS_NAVIGATE_MAX_ALL_SYMBOLS must be a non-negative integer" ;;
+    esac
+    if [[ $STATE_DIR =~ [[:cntrl:]] ]]; then
+        die "unsupported character in state directory: $(printf '%q' "$STATE_DIR")"
+    fi
+}
+
+# Absolute Git work-tree root. Refuses to operate outside Git or at /.
 resolve_root() {
     local root
-    if root=$(git rev-parse --show-toplevel 2>/dev/null) && [[ -n $root ]]; then
-        printf '%s\n' "$root"
-    else
-        pwd -P
+    command -v "$GIT" >/dev/null 2>&1 || die "git is required: $GIT"
+    root=$("$GIT" rev-parse --show-toplevel 2>/dev/null) ||
+        die "not inside a Git work tree: $PWD"
+    [[ -n $root ]] || die "not inside a Git work tree: $PWD"
+    root=$(cd "$root" && pwd -P) || die "cannot resolve Git root: $root"
+    [[ $root != / ]] || die "refusing to index the filesystem root"
+    if [[ $root =~ [[:cntrl:]] ]]; then
+        die "unsupported character in Git root: $(printf '%q' "$root")"
     fi
+    printf '%s\n' "$root"
+}
+
+require_hash_tool() {
+    command -v sha256sum >/dev/null 2>&1 ||
+        command -v shasum >/dev/null 2>&1 ||
+        die "sha256sum or shasum is required"
+}
+
+sha256_stream() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256
+    else
+        die "sha256sum or shasum is required"
+    fi | awk '{print $1}'
 }
 
 sha256_hex() {
-    local hash
-    if command -v sha256sum >/dev/null 2>&1; then
-        hash=$(printf '%s' "$1" | sha256sum)
-    elif command -v shasum >/dev/null 2>&1; then
-        hash=$(printf '%s' "$1" | shasum -a 256)
-    else
-        die "sha256sum or shasum is required"
-    fi
-    printf '%s\n' "${hash%% *}"
+    printf '%s' "$1" | sha256_stream
+}
+
+project_dir() {
+    printf '%s/%s\n' "$STATE_DIR" "$(sha256_hex "$CACHE_VERSION:$1")"
 }
 
 index_path() {
-    printf '%s/%s.tags\n' "$STATE_DIR" "$(sha256_hex "$CACHE_VERSION:$1")"
+    printf '%s/tags\n' "$(project_dir "$1")"
 }
 
-# Print paths relative to the root, one per line. Run from the root.
-list_files() {
-    local ex
-    local -a prune=()
+WORK=
+QUERY_WORK=
+LOCK_DIR=
+INDEX_ROOT=
+INDEX_TAGS=
+PWD_PHYS=
 
-    if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        git ls-files --cached --others --exclude-standard
-        return
+cleanup() {
+    [[ -z $WORK ]] || rm -rf -- "$WORK"
+    [[ -z $QUERY_WORK ]] || rm -rf -- "$QUERY_WORK"
+    release_lock
+}
+
+release_lock() {
+    if [[ -n $LOCK_DIR ]]; then
+        rm -rf -- "$LOCK_DIR"
+        LOCK_DIR=
     fi
-
-    for ex in "${DEFAULT_EXCLUDES[@]}"; do
-        (( ${#prune[@]} )) && prune+=(-o)
-        prune+=(-name "$ex")
-    done
-
-    # Do not descend into nested repositories: their symbols belong to their
-    # own index, not to the directory that happens to contain them. A vendor
-    # directory is only generated when Composer left autoload.php in it.
-    find . -mindepth 1 -maxdepth "$MAX_DEPTH" \
-        \( "${prune[@]}" \) -prune -o \
-        -type d -name vendor -exec test -e '{}/autoload.php' \; -prune -o \
-        -type d -exec test -e '{}/.git' \; -prune -o \
-        -type f -print |
-        sed 's|^\./||'
 }
 
-build_tags() {
-    local root=$1 languages lang
-    local -a kind_args=()
+trap cleanup EXIT
 
-    # Heredocs are parser artifacts, not navigable symbols, so disable that
-    # kind per shell language. Only pass the flag for languages this ctags
-    # build actually knows about; otherwise ctags warns and skips the index.
-    languages=$("$CTAGS" --list-languages 2>/dev/null) || languages=
-    languages=${languages//$'\n'/ }
-    for lang in Sh Zsh; do
-        if [[ " $languages " == *" $lang "* ]]; then
-            kind_args+=("--kinds-$lang=-h")
+lock_age() {
+    local lock=$1 now mtime
+    now=$(date +%s)
+    if mtime=$(stat -c '%Y' "$lock" 2>/dev/null); then
+        :
+    elif mtime=$(stat -f '%m' "$lock" 2>/dev/null); then
+        :
+    else
+        return 0
+    fi
+    printf '%s\n' $((now - mtime))
+}
+
+acquire_lock() {
+    local lock=$1 pid waited=0 age
+
+    while ! mkdir "$lock" 2>/dev/null; do
+        if [[ -f $lock/pid ]]; then
+            pid=$(cat "$lock/pid" 2>/dev/null || true)
+            if [[ -n $pid ]] && ! kill -0 "$pid" 2>/dev/null; then
+                rm -rf -- "$lock"
+                continue
+            fi
+        else
+            sleep 0.2
+            if [[ ! -f $lock/pid ]]; then
+                age=$(lock_age "$lock")
+                if ((age >= 5)); then
+                    rm -rf -- "$lock"
+                    continue
+                fi
+            fi
         fi
+        sleep 0.1
+        waited=$((waited + 1))
+        ((waited < LOCK_TIMEOUT * 10)) ||
+            die "timed out waiting for index lock: $lock"
     done
-
-    (
-        cd "$root" || return 1
-        list_files |
-            "$CTAGS" --quiet=yes --sort=yes --excmd=number --fields=+KSnzZ \
-                ${kind_args[@]+"${kind_args[@]}"} \
-                -f - -L -
-    )
+    printf '%s\n' "$$" >"$lock/pid"
+    LOCK_DIR=$lock
 }
 
-build_index() {
-    local root=$1 index=$2
-    local tmp
-
-    if [[ -e $STATE_DIR && ! -d $STATE_DIR ]]; then
-        die "$STATE_DIR exists but is not a directory"
+query_work() {
+    if [[ -z $QUERY_WORK ]]; then
+        QUERY_WORK=$(mktemp -d "${TMPDIR:-/tmp}/ctags-navigate.XXXXXX") ||
+            die "cannot create a temporary directory"
     fi
-    [[ -d $STATE_DIR ]] || mkdir -p -m 700 -- "$STATE_DIR" || die "cannot create $STATE_DIR"
+    printf '%s\n' "$QUERY_WORK"
+}
 
-    tmp=$(mktemp "$STATE_DIR/.tags.XXXXXX") || die "cannot create a temporary tags file"
-    if ! build_tags "$root" >"$tmp"; then
-        rm -f -- "$tmp"
-        die "ctags failed for $root"
+ctags_identity() {
+    local path stat_line
+    path=$(command -v "$CTAGS" 2>/dev/null || printf '%s' "$CTAGS")
+    if stat -c '%s:%Y:%i' "$path" >/dev/null 2>&1; then
+        stat_line=$(stat -c '%s:%Y:%i' "$path")
+    else
+        stat_line=$(stat -f '%z:%m:%i' "$path" 2>/dev/null || true)
     fi
-    mv -f -- "$tmp" "$index" || {
-        rm -f -- "$tmp"
-        die "cannot write $index"
-    }
+    printf '%s\n%s\n' "$path" "$stat_line" | sha256_stream
+}
+
+filter_file_list() {
+    local root=$1 input=$2 output=$3 path
+    : >"$output"
+
+    while IFS= read -r -d '' path; do
+        if [[ $path =~ [[:cntrl:]] ]]; then
+            printf '%s: skipping unsupported file name: %q\n' "$PROG" "$path" >&2
+            continue
+        fi
+        # git ls-files can report directories for nested repositories and
+        # submodules; only regular files belong in the index. Symlinks are
+        # skipped so a path is never indexed twice.
+        [[ -f $root/$path && ! -L $root/$path ]] || continue
+        printf '%s\0' "$path" >>"$output"
+    done <"$input"
+}
+
+build_file_manifest() {
+    local root=$1 work=$2 line
+
+    "$GIT" -C "$root" ls-files -z --cached --others --exclude-standard \
+        >"$work/files.raw.z" || die "git ls-files failed for $root"
+    filter_file_list "$root" "$work/files.raw.z" "$work/files.z"
+    : >"$work/stat.tsv"
+
+    : >"$work/stat.err"
+    if [[ -s $work/files.z ]]; then
+        if stat -c '%n' /dev/null >/dev/null 2>&1; then
+            (cd "$root" && xargs -0 stat -c $'%n\t%s\t%y\t%z\t%i' -- <"$work/files.z") \
+                >>"$work/stat.tsv" 2>"$work/stat.err" || true
+        else
+            (cd "$root" && xargs -0 stat -f $'%N\t%z\t%m\t%c\t%i' -- <"$work/files.z") \
+                >>"$work/stat.tsv" 2>"$work/stat.err" || true
+        fi
+    fi
+    if [[ -s $work/stat.err ]]; then
+        while IFS= read -r line; do
+            printf '%s: %s\n' "$PROG" "$line" >&2
+        done <"$work/stat.err"
+    fi
+
+    LC_ALL=C sort "$work/stat.tsv" >"$work/stat.sorted"
+}
+
+has_hidden_index_flags() {
+    local root=$1 flagged
+    flagged=$("$GIT" -C "$root" ls-files -v 2>/dev/null |
+        awk '$1 ~ /^[a-z]/ || $1 == "S" { print; exit }')
+    [[ -n $flagged ]]
+}
+
+status_fingerprint() {
+    local root=$1 gnu=0 untracked
+
+    if stat -c '%n' /dev/null >/dev/null 2>&1; then
+        gnu=1
+    fi
+
+    untracked=$(mktemp "${TMPDIR:-/tmp}/ctags-navigate-status.XXXXXX") ||
+        die "cannot create a temporary file"
+    "$GIT" -C "$root" ls-files -z --others --exclude-standard \
+        >"$untracked" 2>/dev/null || true
+
+    {
+        "$GIT" -C "$root" status --porcelain=v1 -z \
+            --untracked-files=normal 2>/dev/null || true
+        "$GIT" -C "$root" diff --no-ext-diff --binary 2>/dev/null || true
+        "$GIT" -C "$root" diff --cached --no-ext-diff --binary 2>/dev/null || true
+        if [[ -s $untracked ]]; then
+            if ((gnu)); then
+                (cd "$root" && xargs -0 stat -c $'%n\t%s\t%y\t%z\t%i' -- \
+                    <"$untracked") 2>/dev/null || true
+            else
+                (cd "$root" && xargs -0 stat -f $'%N\t%z\t%m\t%c\t%i' -- \
+                    <"$untracked") 2>/dev/null || true
+            fi
+        fi
+    } | sha256_stream
+
+    rm -f -- "$untracked"
+}
+
+build_dir_manifest() {
+    local work=$1 ctags_id=$2
+
+    LC_ALL=C awk -F "$TAB" -v OFS="$TAB" '{
+        path = $1
+        dir = path
+        sub(/\/[^\/]*$/, "", dir)
+        if (dir == path) dir = "."
+        print dir, $0
+    }' "$work/stat.sorted" |
+        LC_ALL=C sort -t "$TAB" -k1,1 -k2,2 >"$work/dir-files.tsv"
+
+    rm -rf "$work/hash"
+    mkdir -p "$work/hash"
+    : >"$work/dirs.tsv"
+
+    AWK_HASHDIR=$work/hash AWK_DIRSFILE=$work/dirs.tsv \
+        LC_ALL=C awk -F "$TAB" -v OFS="$TAB" -v ctags_id="$ctags_id" '
+        BEGIN {
+            hashdir = ENVIRON["AWK_HASHDIR"]
+            dirsfile = ENVIRON["AWK_DIRSFILE"]
+        }
+        {
+            dir = $1
+            if (dir != current) {
+                if (current != "") close(out)
+                current = dir
+                id = ++count
+                out = hashdir "/" id
+                print id, dir >> dirsfile
+                print ctags_id > out
+                print dir > out
+            }
+            line = $2
+            for (i = 3; i <= NF; i++) line = line OFS $i
+            print line > out
+        }
+        END { if (current != "") close(out) }
+    ' "$work/dir-files.tsv"
+
+    : >"$work/hashes.txt"
+    if [[ -e $work/hash/1 ]]; then
+        if command -v sha256sum >/dev/null 2>&1; then
+            (cd "$work/hash" && find . -type f -print0 | xargs -0 sha256sum) \
+                >"$work/hashes.txt"
+        else
+            (cd "$work/hash" && find . -type f -print0 | xargs -0 shasum -a 256) \
+                >"$work/hashes.txt"
+        fi
+    fi
+
+    awk -v OFS="$TAB" '{ print $1, $2 }' "$work/hashes.txt" \
+        >"$work/hashes.tsv"
+    awk -F "$TAB" -v OFS="$TAB" 'NR == FNR { dir[$1] = $2; next }
+        { id = $2; sub(/^.*\//, "", id); print dir[id], $1 }' \
+        "$work/dirs.tsv" "$work/hashes.tsv" |
+        LC_ALL=C sort >"$work/dir-manifest.tsv"
+}
+
+generate_parts() {
+    local root=$1 work=$2 own_dir=$3 manifest=$4 dir_files=$5
+    local dir fp rel part output
+
+    mkdir -p "$own_dir"
+    : >"$work/missing.tsv"
+    while IFS="$TAB" read -r dir fp; do
+        [[ -n $dir ]] || continue
+        [[ -f $own_dir/$fp.tags ]] ||
+            printf '%s\t%s\n' "$dir" "$fp" >>"$work/missing.tsv"
+    done <"$manifest"
+
+    [[ -s $work/missing.tsv ]] || return 0
+
+    LC_ALL=C awk -F "$TAB" -v OFS="$TAB" \
+        'NR == FNR { fp[$1] = $2; next }
+         ($1 in fp) { print $1, fp[$1], $2 }' \
+        "$work/missing.tsv" "$dir_files" >"$work/requests.tsv"
+
+    cut -f3 "$work/requests.tsv" | LC_ALL=C sort -u >"$work/ctags-files.rel"
+    : >"$work/ctags-files.abs"
+    while IFS= read -r rel; do
+        [[ -n $rel ]] || continue
+        printf '%s/%s\n' "$root" "$rel" >>"$work/ctags-files.abs"
+    done <"$work/ctags-files.rel"
+
+    [[ -s $work/ctags-files.abs ]] || return 0
+
+    output=$work/ctags.out
+    "$CTAGS" --quiet=yes --sort=no --excmd=number --fields=+KSnzZ \
+        --links=no -f "$output" -L "$work/ctags-files.abs" &
+    ctags_pid=$!
+    trap 'kill "$ctags_pid" 2>/dev/null || true' TERM INT
+    ctags_status=0
+    wait "$ctags_pid" || ctags_status=$?
+    trap - TERM INT
+    ((ctags_status == 0)) || die "ctags failed for $root"
+
+    rm -rf "$work/own.new"
+    mkdir -p "$work/own.new"
+    cut -f2 "$work/requests.tsv" | LC_ALL=C sort -u |
+        while IFS= read -r fp; do
+            : >"$work/own.new/$fp.tags"
+        done
+
+    CTAGS_NAV_ROOT=$root AWK_OUT=$work/own.new awk -F "$TAB" '
+        BEGIN { out = ENVIRON["AWK_OUT"] }
+        function hexval(c) {
+            return index("0123456789abcdef", tolower(c)) - 1
+        }
+        function unescape(s,    result, i, c, h, value, hi, lo) {
+            result = ""
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c != "\\") {
+                    result = result c
+                    continue
+                }
+                i++
+                if (i > length(s)) {
+                    result = result "\\"
+                    break
+                }
+                c = substr(s, i, 1)
+                if (c == "\\") result = result "\\"
+                else if (c == "a") result = result "\a"
+                else if (c == "b") result = result "\b"
+                else if (c == "f") result = result "\f"
+                else if (c == "v") result = result "\v"
+                else if (c == "e") result = result "\033"
+                else if (c == "t") result = result "\t"
+                else if (c == "n") result = result "\n"
+                else if (c == "r") result = result "\r"
+                else if (c == "x") {
+                    h = substr(s, i + 1, 2)
+                    hi = hexval(substr(h, 1, 1))
+                    lo = hexval(substr(h, 2, 1))
+                    if (length(h) == 2 && hi >= 0 && lo >= 0) {
+                        value = hi * 16 + lo
+                        result = result sprintf("%c", value)
+                        i += 2
+                    } else {
+                        result = result c
+                    }
+                } else {
+                    result = result c
+                }
+            }
+            return result
+        }
+        NR == FNR { fp[$1] = $2; next }
+        /^!_TAG_/ { next }
+        NF < 4 { next }
+        {
+            for (i = 3; i <= NF; i++) if ($i == "kind:heredoc") next
+            root = ENVIRON["CTAGS_NAV_ROOT"]
+            name = unescape($1)
+            file = unescape($2)
+            sub(/^\.\//, "", file)
+            if (name ~ /[[:cntrl:]]/ || file ~ /[[:cntrl:]]/) {
+                print "ctags-navigate: skipping unrepresentable tag path: " file \
+                    > "/dev/stderr"
+                next
+            }
+            if (file in fp) key = file
+            else if ((root "/" file) in fp) key = root "/" file
+            else next
+            rest = $3
+            for (i = 4; i <= NF; i++) rest = rest "\t" $i
+            print name "\t" file "\t" rest >> (out "/" fp[key] ".tags")
+        }
+    ' <(CTAGS_NAV_ROOT=$root awk -F "$TAB" -v OFS="$TAB" \
+        '{ print ENVIRON["CTAGS_NAV_ROOT"] "/" $3, $2 }' \
+        "$work/requests.tsv") "$output"
+
+    for part in "$work/own.new"/*.tags; do
+        [[ -e $part ]] || continue
+        mv -f -- "$part" "$own_dir/"
+    done
+}
+
+build_master() {
+    local manifest=$1 own_dir=$2 master=$3 work=$4
+    local dir fp tmp=$work/tags.tmp
+
+    {
+        printf '!_TAG_FILE_FORMAT\t2\t/extended format/\n'
+        printf '!_TAG_FILE_SORTED\t1\t/0=unsorted, 1=sorted/\n'
+        while IFS="$TAB" read -r dir fp; do
+            [[ -n $fp ]] || continue
+            cat "$own_dir/$fp.tags"
+        done <"$manifest" | LC_ALL=C sort
+    } >"$tmp"
+
+    mv -f -- "$tmp" "$master"
+}
+
+prune_parts() {
+    local manifest=$1 own_dir=$2 work=$3 fp part
+
+    cut -f2 "$manifest" | LC_ALL=C sort -u >"$work/current-fps"
+    : >"$work/existing-fps"
+    for part in "$own_dir"/*.tags; do
+        [[ -e $part ]] || continue
+        fp=${part##*/}
+        printf '%s\n' "${fp%.tags}" >>"$work/existing-fps"
+    done
+    LC_ALL=C sort -u "$work/existing-fps" >"$work/existing-fps.sorted"
+
+    LC_ALL=C comm -13 "$work/current-fps" "$work/existing-fps.sorted" |
+        while IFS= read -r fp; do
+            rm -f -- "$own_dir/$fp.tags"
+        done
+}
+
+ensure_index() {
+    local root project master ctags_id stale head status
+
+    validate_environment
+    require_hash_tool
+    root=$(resolve_root)
+    command -v "$CTAGS" >/dev/null 2>&1 || die "ctags is required: $CTAGS"
+
+    project=$(project_dir "$root")
+    master=$project/tags
+    (umask 077 && mkdir -p -- "$project") || die "cannot create $project"
+    acquire_lock "$project/lock"
+
+    for stale in "$project"/.work.*; do
+        [[ -e $stale ]] || continue
+        rm -rf -- "$stale"
+    done
+
+    if ((force_rebuild)); then
+        rm -rf -- "$project/own" "$project/manifest" "$project/tags"
+    fi
+
+    ctags_id=$(ctags_identity)
+    head=$("$GIT" -C "$root" rev-parse HEAD 2>/dev/null || true)
+    status=$(status_fingerprint "$root")
+
+    if ((! force_rebuild)) && [[ -f $master && -f $project/manifest &&
+        -f $project/head && -f $project/ctags-id && -f $project/status ]]; then
+        if [[ $(cat "$project/head") == "$head" &&
+        $(cat "$project/ctags-id") == "$ctags_id" &&
+        $(cat "$project/status") == "$status" ]] &&
+            ! has_hidden_index_flags "$root"; then
+            release_lock
+            INDEX_ROOT=$root
+            INDEX_TAGS=$master
+            return 0
+        fi
+    fi
+
+    WORK=$(mktemp -d "$project/.work.XXXXXX") ||
+        die "cannot create a temporary index directory"
+
+    build_file_manifest "$root" "$WORK"
+    build_dir_manifest "$WORK" "$ctags_id"
+    generate_parts "$root" "$WORK" "$project/own" \
+        "$WORK/dir-manifest.tsv" "$WORK/dir-files.tsv"
+
+    if [[ ! -f $master ]] ||
+        ! cmp -s "$WORK/dir-manifest.tsv" "$project/manifest"; then
+        build_master "$WORK/dir-manifest.tsv" "$project/own" "$master" "$WORK"
+    fi
+
+    prune_parts "$WORK/dir-manifest.tsv" "$project/own" "$WORK"
+    cp -- "$WORK/dir-manifest.tsv" "$project/manifest.tmp"
+    mv -f -- "$project/manifest.tmp" "$project/manifest"
+    printf '%s\n' "$head" >"$project/head"
+    printf '%s\n' "$ctags_id" >"$project/ctags-id"
+    printf '%s\n' "$status" >"$project/status"
+
+    release_lock
+    INDEX_ROOT=$root
+    INDEX_TAGS=$master
 }
 
 # name<US>kind<US>scope<US>file<US>line
@@ -196,11 +630,8 @@ emit_records() {
     local index=$1
 
     awk -F '\t' -v sep="$FIELD_SEP" '
-        /^!/ { next }
+        /^!_TAG_/ { next }
         NF < 4 { next }
-        # Names without a letter or digit ("(", "{", "_", ...) come from
-        # object keys in minified bundles, not navigable symbols.
-        $1 !~ /[A-Za-z0-9]/ { next }
         {
             line = $3
             sub(/;"$/, "", line)
@@ -223,6 +654,12 @@ emit_records() {
             # disabling the kind when building a fresh index.
             if (kind == "heredoc") next
 
+            # Filter punctuation-only parser noise, but keep operator method
+            # names such as "+" or "[]" and _/$ identifiers.
+            noise = $1 ~ /^[[:punct:][:space:]]+$/ && $1 !~ /^[_$]+$/
+            operator = kind == "method" || kind == "function" || kind == "operator"
+            if (noise && !operator) next
+
             file = $2
             sub(/^\.\//, "", file)
 
@@ -232,18 +669,151 @@ emit_records() {
     ' "$index"
 }
 
+check_all_symbols_cap() {
+    local count
+    count=$(emit_records "$INDEX_TAGS" | cut -d "$FIELD_SEP" -f1 |
+        LC_ALL=C sort -u | wc -l)
+    ((count <= MAX_ALL_SYMBOLS)) ||
+        die "too many symbols for an all-symbol search ($count > $MAX_ALL_SYMBOLS); pass a query or raise CTAGS_NAVIGATE_MAX_ALL_SYMBOLS"
+}
+
+emit_declarations() {
+    local query=$1
+
+    emit_records "$INDEX_TAGS" |
+        CTAGS_NAV_ROOT=$INDEX_ROOT CTAGS_NAV_QUERY=$query \
+            awk -F "$FIELD_SEP" -v sep="$FIELD_SEP" '
+            BEGIN {
+                root = ENVIRON["CTAGS_NAV_ROOT"]
+                q = ENVIRON["CTAGS_NAV_QUERY"]
+            }
+            {
+                name = $1
+                file = $4
+                line = $5
+                if (q != "" && name != q) next
+                if (file !~ /^\//) file = root "/" file
+                print "D" sep file sep line sep 1 sep name sep root
+            }'
+}
+
+emit_declaration_keys() {
+    local target=$1 query=$2
+
+    emit_records "$INDEX_TAGS" |
+        CTAGS_NAV_ROOT=$INDEX_ROOT CTAGS_NAV_QUERY=$query \
+            awk -F "$FIELD_SEP" '
+            BEGIN {
+                root = ENVIRON["CTAGS_NAV_ROOT"]
+                q = ENVIRON["CTAGS_NAV_QUERY"]
+            }
+            {
+                if (q != "" && $1 != q) next
+                file = $4
+                if (file !~ /^\//) file = root "/" file
+                print file "\1" sprintf("%010d", $5) "\1" $1
+            }' |
+        LC_ALL=C sort -u >"$target"
+}
+
+emit_reference_records() {
+    local query=$1 qwork out status=0 pattern_count
+    local path line col symbol file key padded_line padded_col
+
+    qwork=$(query_work)
+    out=$qwork/git-grep.out
+    : >"$out"
+
+    if [[ -n $query ]]; then
+        "$GIT" -C "$INDEX_ROOT" grep --untracked -I -z -n --column -o -w -F \
+            -e "$query" -- . >"$out" || status=$?
+    else
+        emit_records "$INDEX_TAGS" | cut -d "$FIELD_SEP" -f1 |
+            LC_ALL=C sort -u >"$qwork/patterns"
+        pattern_count=$(wc -l <"$qwork/patterns")
+        if ((pattern_count > MAX_ALL_SYMBOLS)); then
+            die "too many symbols for an all-symbol search ($pattern_count > $MAX_ALL_SYMBOLS); pass a query or raise CTAGS_NAVIGATE_MAX_ALL_SYMBOLS"
+        fi
+        if [[ -s $qwork/patterns ]]; then
+            "$GIT" -C "$INDEX_ROOT" grep --untracked -I -z -n --column -o -w -F \
+                -f "$qwork/patterns" -- . >"$out" || status=$?
+        fi
+    fi
+
+    ((status <= 1)) || die "git grep failed"
+
+    emit_declaration_keys "$qwork/declaration-keys" "$query"
+    : >"$qwork/references.tsv"
+
+    while IFS= read -r -d '' path; do
+        IFS= read -r -d '' line || break
+        IFS= read -r -d '' col || break
+        IFS= read -r symbol || break
+        if [[ $path =~ [[:cntrl:]] ]]; then
+            printf '%s: skipping reference in unsupported path: %q\n' \
+                "$PROG" "$path" >&2
+            continue
+        fi
+        if [[ $path == /* ]]; then
+            file=$path
+        else
+            file=$INDEX_ROOT/$path
+        fi
+        printf -v padded_line '%010d' "$line"
+        printf -v padded_col '%010d' "$col"
+        key="$file"$'\1'"$padded_line"$'\1'"$symbol"
+        printf '%s\t%s\n' "$key"$'\1'"$padded_col" \
+            "R${FIELD_SEP}${file}${FIELD_SEP}${line}${FIELD_SEP}${col}${FIELD_SEP}${symbol}${FIELD_SEP}${INDEX_ROOT}" \
+            >>"$qwork/references.tsv"
+    done <"$out"
+
+    if [[ -s $qwork/references.tsv ]]; then
+        LC_ALL=C sort -t "$TAB" -k1,1 "$qwork/references.tsv" \
+            >"$qwork/references.sorted"
+        LC_ALL=C sort -u "$qwork/declaration-keys" \
+            >"$qwork/declaration-keys.sorted"
+        LC_ALL=C awk -F "$TAB" '
+            FILENAME == ARGV[1] { declared[$1] = 1; next }
+            {
+                split($1, parts, "\1")
+                key = parts[1] "\1" parts[2] "\1" parts[3]
+            }
+            !(key in declared) { print $2; next }
+            !seen[key] { seen[key] = 1; next }
+            { print $2 }' \
+            "$qwork/declaration-keys.sorted" "$qwork/references.sorted"
+    fi
+}
+
+emit_completions() {
+    local prefix=$1
+
+    emit_records "$INDEX_TAGS" | cut -d "$FIELD_SEP" -f1 |
+        LC_ALL=C sort -u |
+        CTAGS_NAV_PREFIX=$prefix awk '
+            BEGIN { prefix = ENVIRON["CTAGS_NAV_PREFIX"] }
+            prefix == "" || index($0, prefix) == 1'
+}
+
 # Internal fzf preview. Called as: ctags-navigate --preview FILE LINE
 preview_file() {
-    local rel=$1 line=$2 root file start end shown
-    root=$(resolve_root)
-    file="$root/$rel"
+    local rel=$1 line=$2 file start end shown
+    if [[ $rel == /* ]]; then
+        file=$rel
+    else
+        file="$PWD/$rel"
+    fi
 
     [[ $line =~ ^[0-9]+$ ]] || line=1
-    start=$(( line > 2 ? line - 2 : 1 ))
-    end=$(( line + 2 ))
+    start=$((line > 2 ? line - 2 : 1))
+    end=$((line + 2))
 
-    shown=$(relative_path "$root" "$rel")
+    shown=$(relative_path "$file")
     printf '%s:%s\n\n' "$shown" "$line"
+    if [[ ! -f $file ]]; then
+        printf '(no such file)\n'
+        return 0
+    fi
 
     if command -v batcat >/dev/null 2>&1; then
         batcat --color=always --style=numbers \
@@ -261,38 +831,73 @@ preview_file() {
 }
 
 relative_path() {
-    local root=$1 rel=$2
-    local target="$root/$rel" pwd_phys path
+    local target=$1 pwd_phys joined i j
+    local -a target_parts=() pwd_parts=() out=()
 
-    pwd_phys=$(pwd -P)
+    if [[ -z $PWD_PHYS ]]; then
+        PWD_PHYS=$(pwd -P)
+    fi
+    pwd_phys=$PWD_PHYS
+    if [[ $target == "$pwd_phys" ]]; then
+        printf '.\n'
+        return
+    fi
     if [[ $target == "$pwd_phys"/* ]]; then
         printf '%s\n' "${target#"$pwd_phys"/}"
         return
     fi
-    # GNU realpath only; BSD realpath (macOS) has no --relative-to.
-    path=$(realpath -m -s --relative-to="$pwd_phys" -- "$target" 2>/dev/null) ||
-        path=$target
-    printf '%s\n' "$path"
+
+    if [[ -n ${target#/} ]]; then
+        IFS=/ read -r -a target_parts <<<"${target#/}"
+    fi
+    if [[ -n ${pwd_phys#/} ]]; then
+        IFS=/ read -r -a pwd_parts <<<"${pwd_phys#/}"
+    fi
+
+    i=0
+    while ((i < ${#target_parts[@]} && i < ${#pwd_parts[@]})) &&
+        [[ ${target_parts[i]} == "${pwd_parts[i]}" ]]; do
+        i=$((i + 1))
+    done
+
+    for ((j = i; j < ${#pwd_parts[@]}; j++)); do
+        out+=("..")
+    done
+    for ((j = i; j < ${#target_parts[@]}; j++)); do
+        out+=("${target_parts[j]}")
+    done
+
+    if ((${#out[@]} == 0)); then
+        printf '.\n'
+        return
+    fi
+    printf -v joined '%s/' "${out[@]}"
+    printf '%s\n' "${joined%/}"
 }
 
 # Action name used when printing a location in a given --format.
 format_action() {
     case $1 in
-        full) printf '%s' location-generic ;;
-        path) printf '%s' path ;;
-        filename) printf '%s' filename ;;
-        dirname) printf '%s' dirname ;;
-        symbol) printf '%s' symbol ;;
-        *) return 1 ;;
+    full) printf '%s' location-generic ;;
+    path) printf '%s' path ;;
+    filename) printf '%s' filename ;;
+    dirname) printf '%s' dirname ;;
+    symbol) printf '%s' symbol ;;
+    *) return 1 ;;
     esac
 }
 
 resolve_path() {
-    local root=$1 file=$2
-    if (( print_absolute )); then
-        printf '%s/%s\n' "$root" "$file"
+    local root=$1 file=$2 target
+    if [[ $file == /* ]]; then
+        target=$file
     else
-        relative_path "$root" "$file"
+        target="$root/$file"
+    fi
+    if ((print_absolute)); then
+        printf '%s\n' "$target"
+    else
+        relative_path "$target"
     fi
 }
 
@@ -306,18 +911,18 @@ print_raw_record() {
 print_formatted_record() {
     local action=$1 path=$2 line=$3 name=$4 dir
     case $action in
-        location-vim) printf '+%s %q\n' "$line" "$path" ;;
-        location-code) printf -- '-g %q:%s\n' "$path" "$line" ;;
-        location-generic) printf '%s:%s\n' "$path" "$line" ;;
-        path) printf '%s\n' "$path" ;;
-        filename) printf '%s\n' "${path##*/}" ;;
-        dirname)
-            dir=${path%/*}
-            [[ $dir == "$path" ]] && dir=.
-            printf '%s\n' "$dir"
-            ;;
-        symbol) printf '%s\n' "$name" ;;
-        *) return 1 ;;
+    location-vim) printf '+%s %q\n' "$line" "$path" ;;
+    location-code) printf -- '-g %q:%s\n' "$path" "$line" ;;
+    location-generic) printf '%s:%s\n' "$path" "$line" ;;
+    path) printf '%s\n' "$path" ;;
+    filename) printf '%s\n' "${path##*/}" ;;
+    dirname)
+        dir=${path%/*}
+        [[ $dir == "$path" ]] && dir=.
+        printf '%s\n' "$dir"
+        ;;
+    symbol) printf '%s\n' "$name" ;;
+    *) return 1 ;;
     esac
 }
 
@@ -325,7 +930,7 @@ print_record() {
     local action=$1 root=$2 name=$3 file=$4 line=$5
     local path
     path=$(resolve_path "$root" "$file") || return
-    if (( raw_output )); then
+    if ((raw_output)); then
         print_raw_record "$action" "$path" "$line" "$name" "$root"
     else
         print_formatted_record "$action" "$path" "$line" "$name"
@@ -337,12 +942,12 @@ print_record() {
 # --tiebreak=index prefers the tags file's sorted order on ties.
 print_matches() {
     local index=$1 query=$2 action=$3 root=$4
-    local name kind scope file line status=0
+    local name file line status=0
 
     emit_records "$index" |
         fzf --filter="$query" --delimiter="$FIELD_SEP" --with-nth='{4}/{1}' \
             --scheme=path --tiebreak=index |
-        while IFS=$FIELD_SEP read -r name kind scope file line; do
+        while IFS=$FIELD_SEP read -r name _ _ file line; do
             print_record "$action" "$root" "$name" "$file" "$line" || exit 1
         done || status=$?
 
@@ -357,6 +962,14 @@ self_path() {
     printf '%s\n' "$self"
 }
 
+select_mode() {
+    if ((mode_set)) && [[ $mode != "$1" ]]; then
+        usage_die "conflicting modes: $mode and $1"
+    fi
+    mode=$1
+    mode_set=1
+}
+
 force_rebuild=0
 format=full
 format_set=0
@@ -366,113 +979,214 @@ non_interactive=0
 raw_output=0
 actions_spec=""
 query=""
+query_count=0
+mode=picker
+mode_set=0
+preview_file_arg=""
+preview_line_arg=""
 
-while (( $# > 0 )); do
+while (($# > 0)); do
     case "$1" in
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        -r|--rebuild)
-            force_rebuild=1
-            shift
-            ;;
-        --format)
-            (( $# >= 2 )) || die "--format requires an argument"
-            format=$2
-            format_set=1
-            shift 2
-            ;;
-        --format=*)
-            format=${1#*=}
-            format_set=1
-            shift
-            ;;
-        -a|--absolute)
-            print_absolute=1
-            shift
-            ;;
-        --actions)
-            (( $# >= 2 )) || die "--actions requires an argument"
-            actions_spec=$2
-            shift 2
-            ;;
-        --actions=*)
-            actions_spec=${1#*=}
-            shift
-            ;;
-        -o|--open)
-            open_editor=1
-            shift
-            ;;
-        --non-interactive)
-            non_interactive=1
-            shift
-            ;;
-        --raw)
-            raw_output=1
-            shift
-            ;;
-        --root)
-            root=$(resolve_root)
-            printf 'root: %s\nindex: %s\n' "$root" "$(index_path "$root")"
-            exit 0
-            ;;
-        --preview)
-            (( $# >= 3 )) || die "--preview requires FILE and LINE"
-            preview_file "$2" "$3"
-            exit 0
-            ;;
-        --)
-            shift
-            while (( $# > 0 )); do
-                query+="${query:+ }$1"
-                shift
-            done
-            ;;
-        -?*)
-            printf '%s: unknown option: %s\n' "$PROG" "$1" >&2
-            usage >&2
-            exit 2
-            ;;
-        *)
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    -r | --rebuild)
+        force_rebuild=1
+        shift
+        ;;
+    --format)
+        (($# >= 2)) || usage_die "--format requires an argument"
+        format=$2
+        format_set=1
+        shift 2
+        ;;
+    --format=*)
+        format=${1#*=}
+        format_set=1
+        shift
+        ;;
+    -a | --absolute)
+        print_absolute=1
+        shift
+        ;;
+    --actions)
+        (($# >= 2)) || usage_die "--actions requires an argument"
+        actions_spec=$2
+        shift 2
+        ;;
+    --actions=*)
+        actions_spec=${1#*=}
+        shift
+        ;;
+    -o | --open)
+        open_editor=1
+        shift
+        ;;
+    --non-interactive)
+        non_interactive=1
+        shift
+        ;;
+    --raw)
+        raw_output=1
+        shift
+        ;;
+    --ensure-index)
+        select_mode ensure
+        shift
+        ;;
+    --tags-path)
+        select_mode tags_path
+        shift
+        ;;
+    --declarations)
+        select_mode declarations
+        shift
+        ;;
+    --references)
+        select_mode references
+        shift
+        ;;
+    --navigate)
+        select_mode navigate
+        shift
+        ;;
+    --complete)
+        select_mode complete
+        shift
+        ;;
+    --root)
+        select_mode root
+        shift
+        ;;
+    --preview)
+        (($# >= 3)) || usage_die "--preview requires FILE and LINE"
+        select_mode preview
+        preview_file_arg=$2
+        preview_line_arg=$3
+        shift 3
+        ;;
+    --)
+        shift
+        while (($# > 0)); do
             query+="${query:+ }$1"
+            query_count=$((query_count + 1))
             shift
-            ;;
+        done
+        ;;
+    -?*)
+        printf '%s: unknown option: %s\n' "$PROG" "$1" >&2
+        usage >&2
+        exit 2
+        ;;
+    *)
+        query+="${query:+ }$1"
+        query_count=$((query_count + 1))
+        shift
+        ;;
     esac
 done
 
 case "$format" in
-    full|path|filename|dirname|symbol) ;;
-    *) die "invalid format: $format (expected full, path, filename, dirname, or symbol)" ;;
+full | path | filename | dirname | symbol) ;;
+*) usage_die "invalid format: $format (expected full, path, filename, dirname, or symbol)" ;;
 esac
 
-if (( non_interactive )); then
-    (( open_editor )) && die "--open cannot be used with --non-interactive"
-    [[ -z $actions_spec ]] || die "--actions cannot be used with --non-interactive"
+if [[ $mode != picker ]]; then
+    ((format_set)) && usage_die "--format is only used by the picker"
+    ((open_editor)) && usage_die "--open is only used by the picker"
+    ((raw_output)) && usage_die "--raw is only used by the picker"
+    ((non_interactive)) && usage_die "--non-interactive is only used by the picker"
+    [[ -z $actions_spec ]] || usage_die "--actions is only used by the picker"
+    ((query_count <= 1)) || usage_die "machine modes accept at most one query argument"
+    [[ $mode != tags_path ]] || ((! force_rebuild)) ||
+        usage_die "--rebuild cannot be combined with --tags-path"
+    [[ $mode != ensure ]] || ((query_count == 0)) ||
+        usage_die "--ensure-index does not accept a query"
 fi
 
-command -v "$CTAGS" >/dev/null 2>&1 || die "ctags is required: $CTAGS"
+if ((non_interactive)); then
+    ((open_editor)) && usage_die "--open cannot be used with --non-interactive"
+    [[ -z $actions_spec ]] || usage_die "--actions cannot be used with --non-interactive"
+fi
+
+case $mode in
+root)
+    root=$(resolve_root)
+    printf '%s\n' "$root"
+    exit 0
+    ;;
+preview)
+    preview_file "$preview_file_arg" "$preview_line_arg"
+    exit 0
+    ;;
+tags_path)
+    validate_environment
+    require_hash_tool
+    root=$(resolve_root)
+    printf '%s\n' "$(index_path "$root")"
+    exit 0
+    ;;
+ensure)
+    ensure_index
+    printf '%s\n' "$INDEX_TAGS"
+    exit 0
+    ;;
+declarations)
+    ensure_index
+    emit_declarations "$query"
+    exit 0
+    ;;
+references)
+    ensure_index
+    emit_reference_records "$query"
+    exit 0
+    ;;
+navigate)
+    ensure_index
+    [[ -n $query ]] || check_all_symbols_cap
+    emit_declarations "$query"
+    emit_reference_records "$query"
+    exit 0
+    ;;
+complete)
+    ensure_index
+    emit_completions "$query"
+    exit 0
+    ;;
+esac
+
 command -v fzf >/dev/null 2>&1 || die "fzf is required"
 
-root=$(resolve_root)
-index=$(index_path "$root")
-
-if (( force_rebuild )) || [[ ! -f $index ]]; then
-    printf '%s: building symbol index for %s\n' "$PROG" "$root" >&2
-    build_index "$root" "$index"
+if [[ -n $actions_spec ]]; then
+    IFS=',' read -r -a _action_entries <<<"$actions_spec"
+    for entry in "${_action_entries[@]}"; do
+        [[ -z $entry ]] && continue
+        [[ $entry == *=* && -n ${entry#*=} ]] ||
+            usage_die "invalid action: $entry"
+    done
 fi
 
-if (( non_interactive )); then
+if ((! non_interactive)) && [[ ! -t 0 && ! -t 1 && ! -t 2 ]]; then
+    die "interactive picker requires a terminal; use --non-interactive or a machine mode"
+fi
+
+ensure_index
+root=$INDEX_ROOT
+index=$INDEX_TAGS
+
+if ((non_interactive)); then
     action=$(format_action "$format") || die "invalid format: $format"
-    print_matches "$index" "$query" "$action" "$root" || exit $?
-    exit 0
+    picker_status=0
+    print_matches "$index" "$query" "$action" "$root" || picker_status=$?
+    ((picker_status == 1)) && exit 0
+    exit "$picker_status"
 fi
 
 # Actions are KEY=ACTION pairs. The shell passes a context-specific list so
 # the fzf modal only offers shortcuts that make sense for the command line.
 if [[ -z $actions_spec ]]; then
-    if (( ! format_set || open_editor )); then
+    if ((! format_set || open_editor)); then
         enter_action=open-editor
     else
         enter_action=$(format_action "$format") || die "invalid format: $format"
@@ -483,15 +1197,15 @@ fi
 # Header label for an action; fails for unknown actions.
 action_label() {
     case $1 in
-        location-vim) printf '%s' '+LINE FILE' ;;
-        location-code) printf '%s' '-g FILE:LINE' ;;
-        location-generic) printf '%s' 'FILE:LINE' ;;
-        path) printf '%s' path ;;
-        filename) printf '%s' filename ;;
-        dirname) printf '%s' directory ;;
-        symbol) printf '%s' symbol ;;
-        open-editor) printf '%s' "open in ${EDITOR:-vi}" ;;
-        *) return 1 ;;
+    location-vim) printf '%s' '+LINE FILE' ;;
+    location-code) printf '%s' '-g FILE:LINE' ;;
+    location-generic) printf '%s' 'FILE:LINE' ;;
+    path) printf '%s' path ;;
+    filename) printf '%s' filename ;;
+    dirname) printf '%s' directory ;;
+    symbol) printf '%s' symbol ;;
+    open-editor) printf '%s' "open in ${EDITOR:-vi}" ;;
+    *) return 1 ;;
     esac
 }
 
@@ -499,7 +1213,7 @@ action_label() {
 # action_values are parallel arrays (no associative arrays in bash 3.2).
 action_for() {
     local i
-    for (( i = 0; i < ${#action_keys[@]}; i++ )); do
+    for ((i = 0; i < ${#action_keys[@]}; i++)); do
         if [[ ${action_keys[i]} == "$1" ]]; then
             printf '%s' "${action_values[i]}"
             return 0
@@ -516,13 +1230,16 @@ for entry in "${action_entries[@]}"; do
     key=${entry%%=*}
     action=${entry#*=}
     if [[ $key == "$entry" || -z $action ]]; then
-        die "invalid action: $entry"
+        usage_die "invalid action: $entry"
     fi
-    action_label "$action" >/dev/null || die "invalid action: $action"
+    action_label "$action" >/dev/null || usage_die "invalid action: $action"
+    for existing in "${action_keys[@]}"; do
+        [[ $existing != "$key" ]] || usage_die "duplicate action key: $key"
+    done
     action_keys+=("$key")
     action_values+=("$action")
 done
-action_for enter >/dev/null || die "actions must define enter"
+action_for enter >/dev/null || usage_die "actions must define enter"
 
 expect_keys=()
 for key in "${action_keys[@]}"; do
@@ -530,8 +1247,11 @@ for key in "${action_keys[@]}"; do
     expect_keys+=("$key")
 done
 expect_list=
-if (( ${#expect_keys[@]} )); then
-    expect_list=$(IFS=,; printf '%s' "${expect_keys[*]}")
+if ((${#expect_keys[@]})); then
+    expect_list=$(
+        IFS=,
+        printf '%s' "${expect_keys[*]}"
+    )
 fi
 
 header=
@@ -570,7 +1290,7 @@ selected=$(
 ) || {
     status=$?
     # 1: no match, 130: cancelled.
-    (( status == 1 || status == 130 )) && exit 0
+    ((status == 1 || status == 130)) && exit 0
     exit "$status"
 }
 
@@ -589,19 +1309,30 @@ fi
 
 action=$(action_for "$key") || die "unexpected fzf key: $key"
 
-IFS=$FIELD_SEP read -r name kind scope file line <<<"$record"
-target="$root/$file"
+IFS=$FIELD_SEP read -r name _ _ file line <<<"$record"
+if [[ $file == /* ]]; then
+    target=$file
+else
+    target="$root/$file"
+fi
 
 # --raw is used by shell integrations inside command substitutions. It must
 # always return the record and never launch an editor.
-if (( raw_output )); then
+if ((raw_output)); then
     print_record "$action" "$root" "$name" "$file" "$line"
     exit 0
 fi
 
-if (( open_editor )) || [[ $action == open-editor ]]; then
+if ((open_editor)) || [[ $action == open-editor ]]; then
     read -r -a editor <<<"${EDITOR:-vi}"
-    exec "${editor[@]}" "+$line" "$target"
+    case ${editor[0]##*/} in
+    code | codium)
+        exec "${editor[@]}" -g "$target:$line"
+        ;;
+    *)
+        exec "${editor[@]}" "+$line" "$target"
+        ;;
+    esac
 fi
 
 print_record "$action" "$root" "$name" "$file" "$line" ||

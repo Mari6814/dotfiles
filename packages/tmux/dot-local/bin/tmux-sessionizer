@@ -65,6 +65,7 @@ else
     IFS=':' read -ra search_dirs <<< "${TMUX_SESSIONIZER_PATHS:-$HOME/projects}"
     existing_dirs=()
     for dir in "${search_dirs[@]}"; do
+        [[ "$dir" != / ]] && dir=${dir%/}
         [[ -d "$dir" ]] && existing_dirs+=("$dir")
     done
     if [[ ${#existing_dirs[@]} -gt 0 ]]; then
@@ -75,7 +76,10 @@ else
         # labelled "root/repo#worktree".
         entries=()
         while IFS= read -r dir; do
-            label="$(basename "$(dirname "$dir")")/$(basename "$dir")"
+            # Pure parameter expansion: avoid spawning basename/dirname per
+            # entry, since process spawns are slow (e.g. under endpoint AV).
+            parent=${dir%/*}
+            label="${parent##*/}/${dir##*/}"
             # A bare repo keeps its git files (HEAD, objects, refs) at the top
             # level; a normal project keeps them under .git. This cheap test
             # avoids spawning git for every (mostly non-bare) directory.
@@ -83,7 +87,7 @@ else
                 entries+=("$label"$'\t'"$dir")
                 while IFS= read -r worktree; do
                     [[ "$worktree" == "$dir" ]] && continue
-                    entries+=("$label#$(basename "$worktree")"$'\t'"$worktree")
+                    entries+=("$label#${worktree##*/}"$'\t'"$worktree")
                 done < <(git -C "$dir" worktree list --porcelain \
                     | awk '/^worktree /{print $2}')
             else

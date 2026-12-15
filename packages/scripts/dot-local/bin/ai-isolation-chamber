@@ -1,36 +1,32 @@
 #!/bin/bash
 set -euo pipefail
 
-# Single source of truth for the OpenCode image used by default and by
-# --add-opencode. Bump this tag to upgrade OpenCode.
-OPENCODE_IMAGE="ghcr.io/anomalyco/opencode:2.3.2"
+OPENCODE_IMAGE="ghcr.io/anomalyco/opencode:2.5.1"
 
 usage() {
   local prog
   prog="$(basename "$0")"
   cat <<EOF
-Usage: $prog [OPTIONS] [PATH ...] [-- DOCKER_RUN_ARG ...]
+Usage: $prog [OPTIONS] [PATH ...] [-- PODMAN_RUN_ARG ...]
 
-Run OpenCode in a Docker container.
+Run OpenCode in a Podman container.
 
 Arguments:
   PATH            Existing directories or files to mount under
                   /workspace/<basename>.
-                  If omitted, a random temporary workspace is used.
+                  If omitted, the current directory is used.
 
 Options:
   -h, --help      Show this help message and exit.
   --gpu           Expose the host GPU to the container
-                  (adds --gpus all to docker run).
-  --docker-socket Mount the host Docker socket into the container at the
-                  same path. The socket is taken from DOCKER_HOST when it
-                  is a unix:// URI, otherwise from /var/run/docker.sock.
-                  Grants the container full control of the host Docker
-                  daemon.
-  --persistent    Store session state under XDG_STATE_HOME
-                  (default ~/.local/state) instead of /tmp,
-                  so it survives reboots and tmp cleanup.
-  --image IMAGE   Docker image to run OpenCode from (default:
+                  (adds --device nvidia.com/gpu=all to podman run;
+                  requires a host CDI spec providing that device).
+  --force         Allow the implicit current directory to be the home
+                  directory or one of its parents.
+  --temp, --temporary
+                  Store session state under /tmp instead of
+                  XDG_STATE_HOME (default ~/.local/state).
+  --image IMAGE   Podman image to run OpenCode from (default:
                   $OPENCODE_IMAGE). With --add-opencode,
                   IMAGE is the base image to copy OpenCode into. With
                   --containerfile, IMAGE is also the tag given to the
@@ -46,7 +42,7 @@ Options:
                   example the Astral UV image). The base image must
                   provide /bin/sh. Requires --image and is mutually
                   exclusive with --containerfile.
-  --              Pass every remaining argument verbatim to docker run,
+  --              Pass every remaining argument verbatim to podman run,
                   before the image. Use this for extra volumes, networks,
                   published ports, environment variables, and so on.
                   Options and PATHs must come before --.
@@ -56,7 +52,6 @@ Examples:
   $prog ~/projects/myapp
   $prog testtest/ myapp/ README.md
   $prog --gpu ~/projects/myapp
-  $prog --docker-socket ~/projects/myapp
   $prog ~/projects/myapp -- --publish 8080:8080 --network devnet
   $prog --gpu --image intelligence-chamber ~/projects/intelligence
   $prog --image ghcr.io/astral-sh/uv:python3.13-bookworm-slim --add-opencode ~/projects/myapp
@@ -65,10 +60,10 @@ EOF
 }
 
 PATHS=()
-DOCKER_RUN_ARGS=()
+PODMAN_RUN_ARGS=()
 GPU=0
-DOCKER_SOCKET=0
-PERSISTENT=0
+FORCE=0
+TEMPORARY=0
 IMAGE="$OPENCODE_IMAGE"
 IMAGE_EXPLICIT=0
 CONTAINERFILE=""
@@ -83,12 +78,12 @@ while (( $# > 0 )); do
       GPU=1
       shift
       ;;
-    --docker-socket)
-      DOCKER_SOCKET=1
+    --force)
+      FORCE=1
       shift
       ;;
-    --persistent)
-      PERSISTENT=1
+    --temp|--temporary)
+      TEMPORARY=1
       shift
       ;;
     --image)
@@ -114,7 +109,7 @@ while (( $# > 0 )); do
       ;;
     --)
       shift
-      DOCKER_RUN_ARGS=("$@")
+      PODMAN_RUN_ARGS=("$@")
       break
       ;;
     -*)
@@ -144,24 +139,23 @@ if (( ADD_OPENCODE )) && [[ ! "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]]; th
   exit 1
 fi
 
-DOCKER_SOCKET_PATH=""
-if (( DOCKER_SOCKET )); then
-  DOCKER_HOST_URI="${DOCKER_HOST:-unix:///var/run/docker.sock}"
-  if [[ "$DOCKER_HOST_URI" != unix://* ]]; then
-    echo "Error: --docker-socket requires a unix:// DOCKER_HOST (got: $DOCKER_HOST_URI)" >&2
-    exit 1
-  fi
-  DOCKER_SOCKET_PATH="${DOCKER_HOST_URI#unix://}"
-  if [[ ! -S "$DOCKER_SOCKET_PATH" ]]; then
-    echo "Error: Docker socket not found: $DOCKER_SOCKET_PATH" >&2
-    exit 1
+if (( ${#PATHS[@]} == 0 )); then
+  PATHS=("$PWD")
+  if (( ! FORCE )); then
+    PWD_RESOLVED="$(realpath -e -- "$PWD")"
+    HOME_RESOLVED="$(realpath -e -- "$HOME")"
+    GUARD_PATH="${PWD_RESOLVED%/}"
+    if [[ "$HOME_RESOLVED" == "$GUARD_PATH" || "$HOME_RESOLVED" == "$GUARD_PATH"/* ]]; then
+      echo "Error: refusing to mount $PWD_RESOLVED because it contains the home directory; pass --force to override" >&2
+      exit 1
+    fi
   fi
 fi
 
-if (( PERSISTENT )); then
-  SESSION_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/ai-isolation-chamber"
-else
+if (( TEMPORARY )); then
   SESSION_ROOT="${TMPDIR:-/tmp}/ai-isolation-chamber"
+else
+  SESSION_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/ai-isolation-chamber"
 fi
 mkdir -p -- "$SESSION_ROOT"
 chmod 700 -- "$SESSION_ROOT"
@@ -203,19 +197,14 @@ for path in "${PATHS[@]}"; do
   RESOLVED+=("$resolved")
 done
 
-if (( ${#RESOLVED[@]} == 0 )); then
-  SESSION_DIR="$(mktemp -d "$SESSION_ROOT/session-XXXXXX")"
-  MOUNTS=()
-else
-  mapfile -d '' -t MOUNTS < <(printf '%s\0' "${RESOLVED[@]}" | LC_ALL=C sort -z)
-  HASH="$(printf '%s\0' "${MOUNTS[@]}" | sha256sum | cut -c1-12)"
-  SLUG="$(basename -- "${MOUNTS[0]}" | sed 's/[^A-Za-z0-9._-]/-/g' | cut -c1-32)"
-  if [[ -z "$SLUG" || "$SLUG" == "." || "$SLUG" == ".." ]]; then
-    SLUG="session"
-  fi
-  SESSION_DIR="$SESSION_ROOT/${SLUG}-${HASH}"
-  mkdir -p -- "$SESSION_DIR"
+mapfile -d '' -t MOUNTS < <(printf '%s\0' "${RESOLVED[@]}" | LC_ALL=C sort -z)
+HASH="$(printf '%s\0' "${MOUNTS[@]}" | sha256sum | cut -c1-12)"
+SLUG="$(basename -- "${MOUNTS[0]}" | sed 's/[^A-Za-z0-9._-]/-/g' | cut -c1-32)"
+if [[ -z "$SLUG" || "$SLUG" == "." || "$SLUG" == ".." ]]; then
+  SLUG="session"
 fi
+SESSION_DIR="$SESSION_ROOT/${SLUG}-${HASH}"
+mkdir -p -- "$SESSION_DIR"
 
 chmod 700 -- "$SESSION_DIR"
 mkdir -p -- "$SESSION_DIR/workspace" "$SESSION_DIR/home"
@@ -236,19 +225,7 @@ echo "Container home: $SESSION_DIR/home"
 
 GPU_FLAGS=()
 if (( GPU )); then
-  GPU_FLAGS=(--gpus all)
-fi
-
-DOCKER_FLAGS=()
-if (( DOCKER_SOCKET )); then
-  DOCKER_FLAGS=(--volume "$DOCKER_SOCKET_PATH:$DOCKER_SOCKET_PATH")
-  # The container runs as the host user, which is usually not the socket's
-  # group. Add the socket's group so the mounted socket stays usable.
-  DOCKER_FLAGS+=(--group-add "$(stat -c '%g' -- "$DOCKER_SOCKET_PATH")")
-  if [[ "$DOCKER_SOCKET_PATH" != /var/run/docker.sock ]]; then
-    DOCKER_FLAGS+=(--env "DOCKER_HOST=unix://$DOCKER_SOCKET_PATH")
-  fi
-  echo "Docker socket: $DOCKER_SOCKET_PATH"
+  GPU_FLAGS=(--device nvidia.com/gpu=all --security-opt=label=disable)
 fi
 
 if [[ -n "$CONTAINERFILE" ]]; then
@@ -266,7 +243,7 @@ if [[ -n "$CONTAINERFILE" ]]; then
     fi
   fi
   echo "Building image: $IMAGE"
-  docker build -f "$CONTAINERFILE" -t "$IMAGE" "$CONTEXT_DIR"
+  podman build -f "$CONTAINERFILE" -t "$IMAGE" "$CONTEXT_DIR"
 elif (( ADD_OPENCODE )); then
   BASE_IMAGE="$IMAGE"
   OVERLAY_DIR="$SESSION_DIR/overlay"
@@ -284,14 +261,12 @@ elif (( ADD_OPENCODE )); then
   OVERLAY_TEMPLATE="$(cat <<'EOF'
 FROM @OPENCODE_IMAGE@ AS opencode
 FROM @BASE_IMAGE@
-# OpenCode is musl-linked. Keep its runtime out of the base image's system
-# library paths and point the musl loader at the private directory instead.
+# OpenCode is statically musl-linked. Keep its shared runtime out of the
+# base image's system library paths and point the loader at it instead.
 COPY --from=opencode /lib/ld-musl-x86_64.so.1 /lib/ld-musl-x86_64.so.1
 COPY --from=opencode /usr/lib/libstdc++.so.6* /usr/local/lib/opencode-musl/
 COPY --from=opencode /usr/lib/libgcc_s.so.1 /usr/local/lib/opencode-musl/
-COPY --from=opencode /usr/lib/libpcre2-8.so.0 /usr/local/lib/opencode-musl/
 COPY --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
-COPY --from=opencode /usr/bin/rg /usr/local/bin/rg
 RUN ln -sfn opencode /usr/local/bin/opencode2 && \
     printf '%s\n' '/usr/local/lib/opencode-musl' >> /etc/ld-musl-x86_64.path
 ENTRYPOINT ["opencode"]
@@ -303,23 +278,20 @@ EOF
   printf '%s\n' "$OVERLAY_TEMPLATE" > "$OVERLAY_CONTAINERFILE"
 
   echo "Building image: $IMAGE (base: $BASE_IMAGE)"
-  docker build -f "$OVERLAY_CONTAINERFILE" -t "$IMAGE" "$OVERLAY_DIR"
+  podman build -f "$OVERLAY_CONTAINERFILE" -t "$IMAGE" "$OVERLAY_DIR"
 fi
 
 echo "Image: $IMAGE"
 
-# Docker has no keep-id equivalent; run as the host user so that files
-# written to the mounted workspace keep their host ownership. Podman's
-# --userns=keep-id did this implicitly for root images.
-exec docker run -it \
+exec podman run -it \
+  --userns=keep-id \
   --user "$(id -u):$(id -g)" \
   "${GPU_FLAGS[@]}" \
-  "${DOCKER_FLAGS[@]}" \
   "${VOLUMES[@]}" \
   --env HOME=/home/opencode \
   --env XDG_CONFIG_HOME=/home/opencode/.config \
   --env XDG_DATA_HOME=/home/opencode/.local/share \
   --env XDG_STATE_HOME=/home/opencode/.local/state \
   --workdir /workspace \
-  "${DOCKER_RUN_ARGS[@]}" \
+  "${PODMAN_RUN_ARGS[@]}" \
   "$IMAGE"

@@ -92,7 +92,6 @@ end
 vim.opt.rtp:prepend(lazypath)
 
 require("lazy").setup({
-    { "shortcuts/no-neck-pain.nvim", commit = "55f69b7ff536303dcd37460d7cbced9691b3f0a2" },
     -- $ sudo apt install ripgrep fd-find
     -- $ git clone --depth 1 https://github.com/junegunn/fzf.git ~/.fzf && ~/.fzf/install
     { 'nvim-telescope/telescope.nvim',
@@ -167,12 +166,12 @@ require("lazy").setup({
         },
     },
     { "Mari6814/agent-type-with-me", cmd = { "AgentType", "AgentTypeStop" } },
-    --- {
-    ---     url = "git@github.com:Mari6814/nvim-ctags-navigate.git",
-    ---     keys = { "<C-]>" },
-    ---     cmd = { "Ctags", "CtagsReferences", "CtagsNavigate", "CtagsGenerate" },
-    ---     opts = {},
-    --- },
+    {
+        url = "git@github.com:Mari6814/nvim-ctags-navigate.git",
+        keys = { "<C-]>" },
+        cmd = { "Ctags", "CtagsReferences", "CtagsNavigate", "CtagsGenerate" },
+        opts = {},
+    },
 })
 
 --- $ npm i -g pyright
@@ -222,12 +221,6 @@ vim.api.nvim_create_autocmd('FileType', {
     end
     pcall(vim.treesitter.start, ev.buf)
   end,
-})
-
-require("no-neck-pain").setup({
-    width = 120,
-    mappings = { enabled = true },
-    autocmds = { enableOnVimEnter = true },
 })
 
 if vim.fn.executable("rg") == 1 then

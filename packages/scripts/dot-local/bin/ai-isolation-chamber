@@ -283,7 +283,16 @@ fi
 
 echo "Image: $IMAGE"
 
-exec podman run -it \
+# Inside tmux, OpenCode wraps clipboard writes (OSC 52) in tmux passthrough,
+# which tmux drops; unwrap them (tmux-osc52-unwrap from the tmux package) so
+# tmux's own clipboard handling sees them.
+WRAPPER=()
+if [[ -n "${TMUX:-}" && -t 0 && -t 1 ]] && command -v tmux-osc52-unwrap >/dev/null \
+  && command -v python3 >/dev/null; then
+  WRAPPER=(tmux-osc52-unwrap)
+fi
+
+exec "${WRAPPER[@]}" podman run -it \
   --userns=keep-id \
   --user "$(id -u):$(id -g)" \
   "${GPU_FLAGS[@]}" \

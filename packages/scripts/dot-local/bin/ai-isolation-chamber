@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 OPENCODE_IMAGE="ghcr.io/anomalyco/opencode:2.5.1"
@@ -142,8 +142,8 @@ fi
 if (( ${#PATHS[@]} == 0 )); then
   PATHS=("$PWD")
   if (( ! FORCE )); then
-    PWD_RESOLVED="$(realpath -e -- "$PWD")"
-    HOME_RESOLVED="$(realpath -e -- "$HOME")"
+    PWD_RESOLVED="$(realpath -- "$PWD")"
+    HOME_RESOLVED="$(realpath -- "$HOME")"
     GUARD_PATH="${PWD_RESOLVED%/}"
     if [[ "$HOME_RESOLVED" == "$GUARD_PATH" || "$HOME_RESOLVED" == "$GUARD_PATH"/* ]]; then
       echo "Error: refusing to mount $PWD_RESOLVED because it contains the home directory; pass --force to override" >&2
@@ -158,7 +158,7 @@ else
   SESSION_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/ai-isolation-chamber"
 fi
 mkdir -p -- "$SESSION_ROOT"
-chmod 700 -- "$SESSION_ROOT"
+chmod 700 "$SESSION_ROOT"
 
 declare -a RESOLVED=()
 declare -A SEEN_PATHS=()
@@ -175,7 +175,7 @@ for path in "${PATHS[@]}"; do
     exit 1
   fi
 
-  resolved="$(realpath -e -- "$path")"
+  resolved="$(realpath -- "$path")"
 
   if [[ -n "${SEEN_PATHS[$resolved]:-}" ]]; then
     continue
@@ -206,9 +206,9 @@ fi
 SESSION_DIR="$SESSION_ROOT/${SLUG}-${HASH}"
 mkdir -p -- "$SESSION_DIR"
 
-chmod 700 -- "$SESSION_DIR"
+chmod 700 "$SESSION_DIR"
 mkdir -p -- "$SESSION_DIR/workspace" "$SESSION_DIR/home"
-chmod 700 -- "$SESSION_DIR/workspace" "$SESSION_DIR/home"
+chmod 700 "$SESSION_DIR/workspace" "$SESSION_DIR/home"
 
 VOLUMES=(
   --volume "$SESSION_DIR/workspace:/workspace"
@@ -233,7 +233,7 @@ if [[ -n "$CONTAINERFILE" ]]; then
     echo "Error: Containerfile does not exist: $CONTAINERFILE" >&2
     exit 1
   fi
-  CONTAINERFILE="$(realpath -e -- "$CONTAINERFILE")"
+  CONTAINERFILE="$(realpath -- "$CONTAINERFILE")"
   CONTEXT_DIR="$(dirname -- "$CONTAINERFILE")"
   if (( ! IMAGE_EXPLICIT )); then
     IMAGE="chamber-$(basename -- "$CONTEXT_DIR" \

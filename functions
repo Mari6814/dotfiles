@@ -64,6 +64,11 @@
 #
 # Paths that resolve to an absolute location are linked there directly; relative paths are
 # linked under `$TARGET_DIR`.
+#
+# Directories named `internal/` anywhere inside a package are skipped when installing:
+# they keep repo-only resources next to the scripts that use them (for example
+# `packages/ai-isolation-chamber/dot-local/bin/internal/Containerfile`, resolved at runtime
+# by the script via `realpath` on its own installed symlink).
 
 PACKAGE_ICON="📦"
 FILE_ICON="📄"
@@ -232,7 +237,8 @@ function package_show_files() {
 
 	echo "$PACKAGE_ICON $PACKAGE_NAME:"
         # List of all available files in that package
-        AVAILABLE_FILES=$(find "$PACKAGE_DIR" -type f)
+        # internal/ directories hold repo-only resources and are never linked
+        AVAILABLE_FILES=$(find "$PACKAGE_DIR" -type d -name internal -prune -o -type f -print)
         if [ "$VERBOSE_ENABLED" = "true" ]; then
             for FILE in $AVAILABLE_FILES; do
                 echo "$FILE_ICON $FILE"

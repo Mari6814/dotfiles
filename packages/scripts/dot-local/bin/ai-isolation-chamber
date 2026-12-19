@@ -21,6 +21,14 @@ Options:
   --gpu           Expose the host GPU to the container
                   (adds --device nvidia.com/gpu=all to podman run;
                   requires a host CDI spec providing that device).
+  --host-gateway  Make host.docker.internal and host.containers.internal
+                  in the container reach host services, including ones
+                  listening on 127.0.0.1, without --network=host (uses
+                  a slirp4netns network with allow_host_loopback).
+                  Without this flag, those names still resolve to the
+                  host and reach services listening on all interfaces,
+                  but not ones bound to 127.0.0.1 only. Cannot be
+                  combined with a --network/--net argument after --.
   --force         Allow the implicit current directory to be the home
                   directory or one of its parents.
   --temp, --temporary
@@ -52,6 +60,7 @@ Examples:
   $prog ~/projects/myapp
   $prog testtest/ myapp/ README.md
   $prog --gpu ~/projects/myapp
+  $prog --host-gateway ~/projects/myapp
   $prog ~/projects/myapp -- --publish 8080:8080 --network devnet
   $prog --gpu --image intelligence-chamber ~/projects/intelligence
   $prog --image ghcr.io/astral-sh/uv:python3.13-bookworm-slim --add-opencode ~/projects/myapp
@@ -62,6 +71,7 @@ EOF
 PATHS=()
 PODMAN_RUN_ARGS=()
 GPU=0
+HOST_GATEWAY=0
 FORCE=0
 TEMPORARY=0
 IMAGE="$OPENCODE_IMAGE"
@@ -76,6 +86,10 @@ while (( $# > 0 )); do
       ;;
     --gpu)
       GPU=1
+      shift
+      ;;
+    --host-gateway)
+      HOST_GATEWAY=1
       shift
       ;;
     --force)
@@ -137,6 +151,17 @@ fi
 if (( ADD_OPENCODE )) && [[ ! "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]]; then
   echo "Error: invalid image reference: $IMAGE" >&2
   exit 1
+fi
+
+if (( HOST_GATEWAY )); then
+  for arg in "${PODMAN_RUN_ARGS[@]}"; do
+    case "$arg" in
+      --network|--network=*|--net|--net=*)
+        echo "Error: --host-gateway cannot be combined with $arg after --" >&2
+        exit 1
+        ;;
+    esac
+  done
 fi
 
 if (( ${#PATHS[@]} == 0 )); then
@@ -228,6 +253,22 @@ if (( GPU )); then
   GPU_FLAGS=(--device nvidia.com/gpu=all --security-opt=label=disable)
 fi
 
+HOST_GATEWAY_FLAGS=()
+if (( HOST_GATEWAY )); then
+  # Podman's default rootless network resolves host.docker.internal and
+  # host.containers.internal to 10.255.255.254, an alias address netavark
+  # puts on the host loopback interface; only host services listening on
+  # all interfaces answer there. slirp4netns with allow_host_loopback maps
+  # its 10.0.2.2 alias to the host loopback instead, so 127.0.0.1-only
+  # services are reachable too; point both names at it (Podman drops its
+  # automatic entries for names passed to --add-host).
+  HOST_GATEWAY_FLAGS=(
+    --network=slirp4netns:allow_host_loopback=true
+    --add-host=host.docker.internal:10.0.2.2
+    --add-host=host.containers.internal:10.0.2.2
+  )
+fi
+
 if [[ -n "$CONTAINERFILE" ]]; then
   if [[ ! -f "$CONTAINERFILE" ]]; then
     echo "Error: Containerfile does not exist: $CONTAINERFILE" >&2
@@ -296,6 +337,7 @@ exec "${WRAPPER[@]}" podman run -it \
   --userns=keep-id \
   --user "$(id -u):$(id -g)" \
   "${GPU_FLAGS[@]}" \
+  "${HOST_GATEWAY_FLAGS[@]}" \
   "${VOLUMES[@]}" \
   --env HOME=/home/opencode \
   --env XDG_CONFIG_HOME=/home/opencode/.config \

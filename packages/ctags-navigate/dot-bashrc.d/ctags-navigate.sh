@@ -1,4 +1,6 @@
-export SOURCED="$BASH_SOURCE@`date +%H%m%S`:$SOURCED"
+# shellcheck shell=bash
+SOURCED="${BASH_SOURCE[0]}@$(date +%H%m%S):${SOURCED:-}"
+export SOURCED
 
 # Older versions defined a ctags-navigate shell function; drop it so direct
 # CLI use reaches the executable.
@@ -18,8 +20,8 @@ if [[ $- == *i* ]]; then
             value=${value#*=}
 
             case $value in
-                \'*\') value=${value:1:${#value}-2} ;;
-                \"*\") value=${value:1:${#value}-2} ;;
+            \'*\') value=${value:1:${#value}-2} ;;
+            \"*\") value=${value:1:${#value}-2} ;;
             esac
 
             [[ $value != *[[:space:]]* ]] || break
@@ -30,27 +32,65 @@ if [[ $- == *i* ]]; then
         printf '%s\n' "$cmd"
     }
 
-    # Extract the command being typed before the cursor.
+    # Extract the command being typed before the cursor. This tokenizes the
+    # prefix just enough to respect quotes and command separators.
     _ctags_navigate_command() {
-        local line=$1 segment cmd sep
+        local line=$1 i c cmd
+        local quote='' word=''
+        local -a words=()
 
-        segment=$line
-        for sep in ';' '|' '&'; do
-            segment=${segment##*"$sep"}
+        for ((i = 0; i < ${#line}; i++)); do
+            c=${line:i:1}
+            if [[ -n $quote ]]; then
+                if [[ $c == "$quote" ]]; then
+                    quote=
+                else
+                    word+=$c
+                fi
+                continue
+            fi
+
+            case $c in
+            \' | \") quote=$c ;;
+            \\)
+                i=$((i + 1))
+                word+=${line:i:1}
+                ;;
+            ';' | '|' | '&')
+                words=()
+                word=
+                ;;
+            [[:space:]])
+                if [[ -n $word ]]; then
+                    words+=("$word")
+                    word=
+                fi
+                ;;
+            *) word+=$c ;;
+            esac
         done
-        segment=${segment#"${segment%%[![:space:]]*}"}
+        [[ -z $word ]] || words+=("$word")
 
-        while [[ $segment =~ ^[A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+(.*)$ ]]; do
-            segment=${BASH_REMATCH[1]}
-            segment=${segment#"${segment%%[![:space:]]*}"}
+        i=0
+        while ((i < ${#words[@]})); do
+            if [[ ${words[i]} =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+                i=$((i + 1))
+                continue
+            fi
+
+            case ${words[i]} in
+            sudo | doas | env | command | exec | nohup | time | builtin)
+                i=$((i + 1))
+                while ((i < ${#words[@]})) && [[ ${words[i]} == -* ]]; do
+                    [[ ${words[i]} == -[ug] ]] && i=$((i + 1))
+                    i=$((i + 1))
+                done
+                ;;
+            *) break ;;
+            esac
         done
 
-        cmd=${segment%%[[:space:]]*}
-        case $cmd in
-            \'*\') cmd=${cmd:1:${#cmd}-2} ;;
-            \"*\") cmd=${cmd:1:${#cmd}-2} ;;
-        esac
-
+        cmd=${words[i]:-}
         _ctags_navigate_resolve_alias "$cmd"
     }
 
@@ -59,18 +99,18 @@ if [[ $- == *i* ]]; then
         local cmd=$1
 
         case $cmd in
-            cd)
-                printf '%s' 'enter=dirname'
-                ;;
-            vim|nvim|vi)
-                printf '%s' 'enter=location-vim,alt-p=path,alt-d=dirname'
-                ;;
-            code|codium)
-                printf '%s' 'enter=location-code,alt-p=path,alt-d=dirname'
-                ;;
-            *)
-                printf '%s' 'enter=location-generic,alt-p=path,alt-f=filename,alt-d=dirname,alt-s=symbol'
-                ;;
+        cd)
+            printf '%s' 'enter=dirname'
+            ;;
+        vim | nvim | vi)
+            printf '%s' 'enter=location-vim,alt-p=path,alt-d=dirname'
+            ;;
+        code | codium)
+            printf '%s' 'enter=location-code,alt-p=path,alt-d=dirname'
+            ;;
+        *)
+            printf '%s' 'enter=location-generic,alt-p=path,alt-f=filename,alt-d=dirname,alt-s=symbol'
+            ;;
         esac
     }
 
@@ -79,32 +119,32 @@ if [[ $- == *i* ]]; then
         local action=$1 file=$2 line=$3 name=$4 dir
 
         case $action in
-            location-vim)
-                printf '+%s %q' "$line" "$file"
-                ;;
-            location-code)
-                printf -- '-g %q:%s' "$file" "$line"
-                ;;
-            location-generic)
-                printf '%q:%s' "$file" "$line"
-                ;;
-            path)
-                printf '%q' "$file"
-                ;;
-            filename)
-                printf '%q' "${file##*/}"
-                ;;
-            dirname)
-                dir=${file%/*}
-                [[ $dir == "$file" ]] && dir=.
-                printf '%q' "$dir"
-                ;;
-            symbol)
-                printf '%q' "$name"
-                ;;
-            *)
-                return 1
-                ;;
+        location-vim)
+            printf '+%s %q' "$line" "$file"
+            ;;
+        location-code)
+            printf -- '-g %q:%s' "$file" "$line"
+            ;;
+        location-generic | open-editor)
+            printf '%q:%s' "$file" "$line"
+            ;;
+        path)
+            printf '%q' "$file"
+            ;;
+        filename)
+            printf '%q' "${file##*/}"
+            ;;
+        dirname)
+            dir=${file%/*}
+            [[ $dir == "$file" ]] && dir=.
+            printf '%q' "$dir"
+            ;;
+        symbol)
+            printf '%q' "$name"
+            ;;
+        *)
+            return 1
+            ;;
         esac
     }
 
@@ -124,7 +164,7 @@ if [[ $- == *i* ]]; then
     }
 
     _ctags_navigate_insert() {
-        local line cmd raw action file line_no name root text
+        local line cmd raw action file line_no name text
         local query start actions
 
         line=${READLINE_LINE:0:READLINE_POINT}
@@ -135,14 +175,14 @@ if [[ $- == *i* ]]; then
         # use it as the initial fzf query and replace it with the selection.
         if [[ $line =~ (^|[[:space:]])([^[:space:]]*)$ ]]; then
             query=${BASH_REMATCH[2]}
-            start=$(( ${#line} - ${#query} ))
+            start=$((${#line} - ${#query}))
         else
             query=
             start=${#line}
         fi
 
         # Do not treat the command itself as the symbol to replace.
-        if (( start == 0 )); then
+        if ((start == 0)); then
             query=
             start=${#line}
         fi
@@ -150,11 +190,16 @@ if [[ $- == *i* ]]; then
         raw=$(_ctags_navigate_pick "$actions" "$query") || return
         [[ -n $raw ]] || return
 
-        IFS=$'\x1f' read -r action file line_no name root <<<"$raw"
+        IFS=$'\x1f' read -r action file line_no name _ <<<"$raw"
         text=$(_ctags_navigate_text "$action" "$file" "$line_no" "$name") || return
         [[ -n $text ]] || return
 
-        READLINE_LINE="${READLINE_LINE:0:start}${text}${READLINE_LINE:READLINE_POINT}"
+        local after=${READLINE_LINE:READLINE_POINT} suffix=
+        if [[ $after =~ ^([^[:space:]]*)(.*)$ ]]; then
+            suffix=${BASH_REMATCH[2]}
+        fi
+
+        READLINE_LINE="${READLINE_LINE:0:start}${text}${suffix}"
         READLINE_POINT=$((start + ${#text}))
     }
 
@@ -163,7 +208,7 @@ if [[ $- == *i* ]]; then
     # (the action's text, e.g. FILE:LINE). Register it per command, e.g.:
     #     complete -F _ctags_navigate_complete mycommand
     _ctags_navigate_complete() {
-        local cmd=$1 query=$2 raw action file line_no name root text actions
+        local cmd=$1 query=$2 raw action file line_no name text actions
 
         COMPREPLY=()
         actions=$(_ctags_navigate_actions "$cmd")
@@ -171,7 +216,7 @@ if [[ $- == *i* ]]; then
         raw=$(_ctags_navigate_pick "$actions" "$query") || return
         [[ -n $raw ]] || return
 
-        IFS=$'\x1f' read -r action file line_no name root <<<"$raw"
+        IFS=$'\x1f' read -r action file line_no name _ <<<"$raw"
         text=$(_ctags_navigate_text "$action" "$file" "$line_no" "$name") || return
         [[ -n $text ]] || return
 

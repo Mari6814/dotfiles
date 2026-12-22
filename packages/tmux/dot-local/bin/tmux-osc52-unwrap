@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Run a command in a pty and unwrap tmux-passthrough OSC 52 in its output.
+
+Usage: tmux-osc52-unwrap COMMAND [ARG ...]
+
+Some TUIs (OpenCode/OpenTUI) detect tmux from its XTVERSION reply and send
+clipboard writes as DCS passthrough (ESC P tmux; ESC ESC ] 52 ; ... ESC \\).
+tmux drops those unless allow-passthrough is on, and even then forwards them
+raw to the outer terminal, skipping tmux's own clipboard handling (and the
+pane-set-clipboard hook). This proxy rewrites them to plain OSC 52 so tmux
+handles them like any other app's clipboard write. Everything else is passed
+through untouched.
+"""
+
+import errno
+import fcntl
+import os
+import pty
+import select
+import signal
+import sys
+import termios
+import tty
+
+PREFIX = b"\x1bPtmux;"
+MAX_PENDING = 1 << 20
+
+
+def unwrap(buf):
+    """Return (bytes to write now, bytes to hold until more data arrives)."""
+    out = bytearray()
+    while True:
+        start = buf.find(PREFIX)
+        if start < 0:
+            # Hold back a trailing partial PREFIX, if any.
+            for keep in range(min(len(PREFIX) - 1, len(buf)), 0, -1):
+                if PREFIX.startswith(buf[-keep:]):
+                    out += buf[:-keep]
+                    return bytes(out), buf[-keep:]
+            out += buf
+            return bytes(out), b""
+        out += buf[:start]
+        inner = bytearray()
+        i = start + len(PREFIX)
+        end = None
+        while i < len(buf):
+            b = buf[i]
+            if b == 0x1B:
+                if i + 1 >= len(buf):
+                    break
+                nxt = buf[i + 1]
+                if nxt == 0x1B:
+                    inner.append(0x1B)
+                    i += 2
+                    continue
+                if nxt == 0x5C:  # ESC \ terminates the DCS
+                    end = i + 2
+                    break
+            inner.append(b)
+            i += 1
+        if end is None:
+            if len(buf) - start > MAX_PENDING:
+                out += buf[start:]
+                return bytes(out), b""
+            return bytes(out), buf[start:]
+        if inner.startswith(b"\x1b]52;"):
+            out += inner
+        else:
+            out += buf[start:end]
+        buf = buf[end:]
+
+
+def copy_winsize(src_fd, dst_fd):
+    try:
+        size = fcntl.ioctl(src_fd, termios.TIOCGWINSZ, b"\0" * 8)
+        fcntl.ioctl(dst_fd, termios.TIOCSWINSZ, size)
+    except OSError:
+        pass
+
+
+def write_all(fd, data):
+    while data:
+        try:
+            n = os.write(fd, data)
+        except InterruptedError:
+            continue
+        data = data[n:]
+
+
+def main(argv):
+    if not argv:
+        sys.stderr.write("usage: tmux-osc52-unwrap COMMAND [ARG ...]\n")
+        return 2
+    stdin, stdout = sys.stdin.fileno(), sys.stdout.fileno()
+    if not (os.isatty(stdin) and os.isatty(stdout)):
+        os.execvp(argv[0], argv)
+
+    pid, master = pty.fork()
+    if pid == 0:
+        try:
+            os.execvp(argv[0], argv)
+        except OSError as e:
+            sys.stderr.write(f"tmux-osc52-unwrap: {argv[0]}: {e.strerror}\n")
+            os._exit(127)
+
+    copy_winsize(stdin, master)
+    signal.signal(signal.SIGWINCH, lambda *_: copy_winsize(stdin, master))
+    saved = termios.tcgetattr(stdin)
+    tty.setraw(stdin)
+    pending = b""
+    try:
+        fds = [stdin, master]
+        while True:
+            try:
+                ready, _, _ = select.select(fds, [], [])
+            except InterruptedError:
+                continue
+            if master in ready:
+                try:
+                    data = os.read(master, 65536)
+                except OSError as e:
+                    if e.errno != errno.EIO:
+                        raise
+                    data = b""
+                if not data:
+                    break
+                out, pending = unwrap(pending + data)
+                write_all(stdout, out)
+            if stdin in ready:
+                data = os.read(stdin, 65536)
+                if not data:
+                    fds.remove(stdin)
+                else:
+                    write_all(master, data)
+        if pending:
+            write_all(stdout, pending)
+    finally:
+        termios.tcsetattr(stdin, termios.TCSAFLUSH, saved)
+
+    _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status) & 0xFF
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -92,24 +92,6 @@ end
 vim.opt.rtp:prepend(lazypath)
 
 require("lazy").setup({
-    -- local working copy: the agent types into the same buffer you edit
-    -- (a dir spec, not a repo URL: edits in that checkout are live;
-    -- loaded lazily the first time one of its commands is used)
-    {
-        dir = "/home/marian/projects/agent-type-with-me/nvim-plugin/agent-type-with-me",
-        name = "agent-type-with-me",
-        cmd = {
-            "AgentTypeStart",
-            "AgentTypeStop",
-            "AgentTypeMode",
-            "AgentTypeStatus",
-            "AgentTypeAnswer",
-            "AgentTypeAsk",
-            "AgentTypeDebug",
-        },
-    },
-    { "shortcuts/no-neck-pain.nvim", commit = "55f69b7ff536303dcd37460d7cbced9691b3f0a2" },
-    { 'nvim-treesitter/nvim-treesitter', commit = "cf12346a3414fa1b06af75c79faebe7f76df080a" }, -- last commit of the legacy master branch; main is a breaking rewrite
     -- $ sudo apt install ripgrep fd-find
     -- $ git clone --depth 1 https://github.com/junegunn/fzf.git ~/.fzf && ~/.fzf/install
     { 'nvim-telescope/telescope.nvim',
@@ -220,46 +202,18 @@ vim.api.nvim_create_autocmd('LspAttach', {
   end,
 })
 
-require'nvim-treesitter.configs'.setup{
-  ensure_installed = {
-    'bash',
-    'css',
-    'go',
-    'gomod',
-    'html',
-    'javascript',
-    'json',
-    'lua',
-    'markdown',
-    'markdown_inline',
-    'python',
-    'query',
-    'rust',
-    'tmux',
-    'toml',
-    'tsx',
-    'typescript',
-    'vim',
-    'vimdoc',
-    'yaml'
-  },
-  sync_install = false,
-  auto_install = true,
-  highlight = { enable = true },
-  additional_vim_regex_highlighting = false,
-  disable = function(lang, buf)
-      local max_filesize = 100 * 1024 -- 100 KB
-      local ok, stats = pcall(vim.loop.fs_stat, vim.api.nvim_buf_get_name(buf))
-      if ok and stats and stats.size > max_filesize then
-          return true
-      end
+-- treesitter highlighting from nvim's built-in parsers (c, lua, markdown,
+-- query, vim, vimdoc); other filetypes keep regex syntax highlighting
+vim.api.nvim_create_autocmd('FileType', {
+  group = vim.api.nvim_create_augroup('UserTreesitter', {}),
+  callback = function(ev)
+    local max_filesize = 100 * 1024 -- 100 KB
+    local ok, stats = pcall(vim.uv.fs_stat, vim.api.nvim_buf_get_name(ev.buf))
+    if ok and stats and stats.size > max_filesize then
+      return
+    end
+    pcall(vim.treesitter.start, ev.buf)
   end,
-}
-
-require("no-neck-pain").setup({
-    width = 120,
-    mappings = { enabled = true },
-    autocmds = { enableOnVimEnter = true },
 })
 
 if vim.fn.executable("rg") == 1 then

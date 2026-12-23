@@ -1,0 +1,27 @@
+# Canonical multi-stage Containerfile for ai-isolation-chamber.
+#
+# ai-isolation-chamber always builds from this file, selecting the stage
+# for the use case:
+#   - normal runs (--temp/--gpu/etc., no mode flag):  --target run
+#   - --detach / --continue / --stop:                --target chamber
+#
+# OPENCODE_IMAGE is passed as a --build-arg by the script, so the pin
+# lives there (packages/ai-isolation-chamber/dot-local/bin/
+# ai-isolation-chamber); the default below only matters for manual
+# podman builds.
+#
+# Edit this file in your dotfiles to customize every chamber (extra
+# packages, tools, config). Use `ai-isolation-chamber --containerfile
+# FILE` to replace it for a single project instead.
+
+ARG OPENCODE_IMAGE=ghcr.io/anomalyco/opencode:2.5.1
+
+# `run`: plain OpenCode, for normal interactive chambers.
+FROM ${OPENCODE_IMAGE} AS run
+
+# `chamber`: headless chambers (--detach/--continue) — OpenCode plus
+# tmux (the in-container tmux server) and python3, needed by the seeded
+# tmux-osc52-unwrap helper so clipboard writes can bubble out to the
+# host layer.
+FROM ${OPENCODE_IMAGE} AS chamber
+RUN apk add --no-cache tmux python3

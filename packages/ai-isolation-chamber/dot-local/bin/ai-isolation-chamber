@@ -1,0 +1,635 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+OPENCODE_IMAGE="ghcr.io/anomalyco/opencode:2.6.7"
+# The canonical multi-stage Containerfile is repo-only data (the installer
+# skips internal/ directories) living directly next to this script; it is
+# resolved relative to the script's real location, following the symlink
+# the installer creates.
+CHAMBER_CONTAINERFILE="$(dirname -- "$(realpath -- "$0")")/internal/Containerfile"
+
+usage() {
+  local prog
+  prog="$(basename "$0")"
+  cat <<EOF
+Usage: $prog [OPTIONS] [PATH ...] [-- PODMAN_RUN_ARG ...]
+
+Run OpenCode in a Podman container.
+
+Chambers are built from the canonical multi-stage Containerfile that
+ships with this script in the dotfiles repo
+(packages/ai-isolation-chamber/dot-local/bin/internal/Containerfile):
+normal runs use its 'run' stage (plain OpenCode), --detach/--continue
+use its 'chamber' stage (OpenCode + tmux + python3). Edit that file to
+customize every chamber; --containerfile replaces it for one project;
+--image runs a raw image directly.
+
+Arguments:
+  PATH            Existing directories or files to mount under
+                  /workspace/<basename>.
+                  If omitted, the current directory is used and the
+                  container starts inside the mounted project at
+                  /workspace/<basename> instead of /workspace (an
+                  explicit -w/--workdir after -- overrides this).
+
+Options:
+  -h, --help      Show this help message and exit.
+  --gpu           Expose the host GPU to the container
+                  (adds --device nvidia.com/gpu=all to podman run;
+                  requires a host CDI spec providing that device).
+  --host-gateway  Make host.docker.internal and host.containers.internal
+                  in the container reach host services, including ones
+                  listening on 127.0.0.1, without --network=host (uses
+                  a slirp4netns network with allow_host_loopback).
+                  Without this flag, those names still resolve to the
+                  host and reach services listening on all interfaces,
+                  but not ones bound to 127.0.0.1 only. Cannot be
+                  combined with a --network/--net argument after --.
+  -d, --detach    Launch the chamber as a headless background base
+                  (podman run -d) that stays alive until --stop, with
+                  tmux running INSIDE the container, its socket on the
+                  chamber home volume. The container is named
+                  deterministically from the mounted paths. The chamber
+                  home is seeded with the host tmux configuration
+                  (~/.tmux.conf or XDG, ~/.tmux.d) and
+                  tmux-osc52-unwrap, so the in-container tmux behaves
+                  like the host one and clipboard writes bubble out to
+                  the layer that can reach a real clipboard. Built from
+                  the 'chamber' stage of the built-in Containerfile,
+                  which provides tmux and python3.
+  -c, --continue  Connect to this session's chamber: start the
+                  container if stopped, create (or reuse) the
+                  deterministic tmux session inside it -- its first
+                  window runs OpenCode, falling back to a shell when
+                  OpenCode exits -- and attach. Inside the host tmux
+                  this opens (or reuses) a window showing the chamber
+                  session; outside it attaches directly. Agents inside
+                  the container can spawn further OpenCode windows with
+                  /home/opencode/.local/bin/chamber-new-window.
+                  Requires --detach first; other options are ignored.
+  --stop          Stop this session's chamber: kill its in-container
+                  tmux server, then stop and remove its container.
+                  Other options are ignored; like --continue it only
+                  derives the session identity from the paths.
+  --force         Allow the implicit current directory to be the home
+                  directory or one of its parents.
+  --temp, --temporary
+                  Store session state under /tmp instead of
+                  XDG_STATE_HOME (default ~/.local/state).
+  --image IMAGE   Run this raw Podman image directly, bypassing the
+                  built-in Containerfile. With --add-opencode, IMAGE is
+                  the base image to copy OpenCode into (default:
+                  $OPENCODE_IMAGE). With --containerfile, IMAGE is also
+                  the tag given to the built image (default:
+                  chamber-<context-dir-name>).
+  --containerfile=FILE
+                  Replace the built-in Containerfile with FILE: build
+                  it as-is (final stage, no stage selection) and run
+                  the result. The build context is the directory
+                  containing the Containerfile. Layers are cached, so
+                  rebuilding is incremental. For --detach the built
+                  image must provide tmux itself.
+  --add-opencode  Build a temporary image from --image, copy OpenCode
+                  into it from the default OpenCode image, and run that.
+                  Useful for adding OpenCode to another image (for
+                  example the Astral UV image). The base image must
+                  provide /bin/sh. Requires --image and is mutually
+                  exclusive with --containerfile.
+  --              Pass every remaining argument verbatim to podman run,
+                  before the image. Use this for extra volumes, networks,
+                  published ports, environment variables, and so on.
+                  Options and PATHs must come before --.
+
+Examples:
+  $prog
+  $prog ~/projects/myapp
+  $prog testtest/ myapp/ README.md
+  $prog --gpu ~/projects/myapp
+  $prog --host-gateway ~/projects/myapp
+  $prog -d ~/projects/myapp
+  $prog -c ~/projects/myapp
+  $prog --stop ~/projects/myapp
+  $prog -d --containerfile ~/projects/myapp/chamber/Containerfile --image myapp-chamber ~/projects/myapp
+  $prog ~/projects/myapp -- --publish 8080:8080 --network devnet
+  $prog --gpu --image intelligence-chamber ~/projects/intelligence
+  $prog --image ghcr.io/astral-sh/uv:python3.13-bookworm-slim --add-opencode ~/projects/myapp
+  $prog --gpu --containerfile ~/projects/intelligence/chamber/Containerfile --image intelligence-chamber ~/projects/intelligence
+EOF
+}
+
+PATHS=()
+PODMAN_RUN_ARGS=()
+MODE="run"
+GPU=0
+HOST_GATEWAY=0
+FORCE=0
+TEMPORARY=0
+IMAGE="$OPENCODE_IMAGE"
+IMAGE_EXPLICIT=0
+CONTAINERFILE=""
+ADD_OPENCODE=0
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --gpu)
+      GPU=1
+      shift
+      ;;
+    --host-gateway)
+      HOST_GATEWAY=1
+      shift
+      ;;
+    -d|--detach)
+      MODE="detach"
+      shift
+      ;;
+    -c|--continue)
+      MODE="continue"
+      shift
+      ;;
+    --stop)
+      MODE="stop"
+      shift
+      ;;
+    --force)
+      FORCE=1
+      shift
+      ;;
+    --temp|--temporary)
+      TEMPORARY=1
+      shift
+      ;;
+    --image)
+      if [[ -z "${2:-}" ]]; then
+        echo "Error: --image requires a value" >&2
+        exit 1
+      fi
+      IMAGE="$2"
+      IMAGE_EXPLICIT=1
+      shift 2
+      ;;
+    --containerfile)
+      if [[ -z "${2:-}" ]]; then
+        echo "Error: --containerfile requires a value" >&2
+        exit 1
+      fi
+      CONTAINERFILE="$2"
+      shift 2
+      ;;
+    --add-opencode)
+      ADD_OPENCODE=1
+      shift
+      ;;
+    --)
+      shift
+      PODMAN_RUN_ARGS=("$@")
+      break
+      ;;
+    -*)
+      echo "Error: unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      PATHS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+# --continue and --stop only derive the session identity from the paths;
+# every other option is irrelevant to them and silently ignored. When
+# several mode flags are given, the last one wins.
+IS_LAUNCH=1
+if [[ "$MODE" == "continue" || "$MODE" == "stop" ]]; then
+  IS_LAUNCH=0
+fi
+
+if (( IS_LAUNCH )); then
+  if (( ADD_OPENCODE )) && [[ -n "$CONTAINERFILE" ]]; then
+    echo "Error: --add-opencode and --containerfile are mutually exclusive" >&2
+    exit 1
+  fi
+
+  if (( ADD_OPENCODE )) && (( ! IMAGE_EXPLICIT )); then
+    echo "Error: --add-opencode requires --image" >&2
+    exit 1
+  fi
+
+  if (( ADD_OPENCODE )) && [[ ! "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]]; then
+    echo "Error: invalid image reference: $IMAGE" >&2
+    exit 1
+  fi
+
+  if (( HOST_GATEWAY )); then
+    for arg in "${PODMAN_RUN_ARGS[@]}"; do
+      case "$arg" in
+        --network|--network=*|--net|--net=*)
+          echo "Error: --host-gateway cannot be combined with $arg after --" >&2
+          exit 1
+          ;;
+      esac
+    done
+  fi
+fi
+
+IMPLICIT_PWD=0
+if (( ${#PATHS[@]} == 0 )); then
+  PATHS=("$PWD")
+  IMPLICIT_PWD=1
+  if (( IS_LAUNCH )) && (( ! FORCE )); then
+    PWD_RESOLVED="$(realpath -- "$PWD")"
+    HOME_RESOLVED="$(realpath -- "$HOME")"
+    GUARD_PATH="${PWD_RESOLVED%/}"
+    if [[ "$HOME_RESOLVED" == "$GUARD_PATH" || "$HOME_RESOLVED" == "$GUARD_PATH"/* ]]; then
+      echo "Error: refusing to mount $PWD_RESOLVED because it contains the home directory; pass --force to override" >&2
+      exit 1
+    fi
+  fi
+fi
+
+if (( IS_LAUNCH )); then
+  if (( TEMPORARY )); then
+    SESSION_ROOT="${TMPDIR:-/tmp}/ai-isolation-chamber"
+  else
+    SESSION_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/ai-isolation-chamber"
+  fi
+  mkdir -p -- "$SESSION_ROOT"
+  chmod 700 "$SESSION_ROOT"
+fi
+
+declare -a RESOLVED=()
+declare -A SEEN_PATHS=()
+declare -A SEEN_NAMES=()
+
+for path in "${PATHS[@]}"; do
+  if [[ ! -e "$path" ]]; then
+    echo "Error: path does not exist: $path" >&2
+    exit 1
+  fi
+
+  if [[ ! -d "$path" && ! -f "$path" ]]; then
+    echo "Error: path is not a directory or regular file: $path" >&2
+    exit 1
+  fi
+
+  resolved="$(realpath -- "$path")"
+
+  if [[ -n "${SEEN_PATHS[$resolved]:-}" ]]; then
+    continue
+  fi
+  SEEN_PATHS["$resolved"]=1
+
+  name="$(basename -- "$resolved")"
+  if [[ -z "$name" || "$name" == "/" || "$name" == "." || "$name" == ".." ]]; then
+    echo "Error: cannot mount path with an invalid basename: $path" >&2
+    exit 1
+  fi
+
+  if [[ -n "${SEEN_NAMES[$name]:-}" ]]; then
+    echo "Error: duplicate destination name '$name': ${SEEN_NAMES[$name]} and $path" >&2
+    exit 1
+  fi
+
+  SEEN_NAMES["$name"]="$path"
+  RESOLVED+=("$resolved")
+done
+
+mapfile -d '' -t MOUNTS < <(printf '%s\0' "${RESOLVED[@]}" | LC_ALL=C sort -z)
+HASH="$(printf '%s\0' "${MOUNTS[@]}" | sha256sum | cut -c1-12)"
+SLUG="$(basename -- "${MOUNTS[0]}" | sed 's/[^A-Za-z0-9._-]/-/g' | cut -c1-32)"
+if [[ -z "$SLUG" || "$SLUG" == "." || "$SLUG" == ".." ]]; then
+  SLUG="session"
+fi
+
+# The slug-hash derived from the mounts identifies the chamber: the
+# container name, the tmux session name (inside the container), and the
+# state directory all derive from it, so --continue/--stop from the same
+# paths (or from the same implicit working directory) find the same
+# chamber.
+CONTAINER_NAME="chamber-${SLUG}-${HASH}"
+# tmux session names must not contain dots.
+TMUX_SESSION="chamber-${SLUG//./-}-${HASH}"
+# Socket of the tmux server inside the container. It lives on the
+# chamber home volume, so it survives container restarts (stale sockets
+# are removed on bootstrap) and is visible on the host side as well.
+SOCK_C="/home/opencode/.local/state/tmux.sock"
+
+if [[ "$MODE" == "continue" ]]; then
+  if ! podman container exists "$CONTAINER_NAME" 2>/dev/null; then
+    echo "Error: no chamber container $CONTAINER_NAME for this session; launch one with $(basename "$0") --detach first" >&2
+    exit 1
+  fi
+  if [[ "$(podman container inspect --format '{{.State.Running}}' "$CONTAINER_NAME")" != "true" ]]; then
+    echo "Starting chamber container: $CONTAINER_NAME"
+    podman start "$CONTAINER_NAME" >/dev/null
+  fi
+  if ! podman exec "$CONTAINER_NAME" sh -c 'command -v tmux >/dev/null'; then
+    echo "Error: chamber image has no tmux, which --continue needs; launch the chamber with an image that has tmux (the built-in Containerfile provides it in its chamber stage)" >&2
+    exit 1
+  fi
+  if (( IMPLICIT_PWD )); then
+    EXEC_WORKDIR="/workspace/$(basename -- "${MOUNTS[0]}")"
+  else
+    EXEC_WORKDIR="/workspace"
+  fi
+  podman exec "$CONTAINER_NAME" mkdir -p /home/opencode/.local/state
+  if ! podman exec "$CONTAINER_NAME" tmux -S "$SOCK_C" list-sessions >/dev/null 2>&1; then
+    # No server running: clear a socket file left behind by a server
+    # that died with a previous container instance.
+    podman exec "$CONTAINER_NAME" rm -f -- "$SOCK_C"
+  fi
+  if ! podman exec "$CONTAINER_NAME" tmux -S "$SOCK_C" has-session -t "=$TMUX_SESSION" 2>/dev/null; then
+    WINDOW_CMD="sh -c 'opencode; exec sh'"
+    if podman exec "$CONTAINER_NAME" test -x /home/opencode/.local/bin/chamber-opencode; then
+      WINDOW_CMD=/home/opencode/.local/bin/chamber-opencode
+    fi
+    echo "Creating tmux session: $TMUX_SESSION"
+    podman exec "$CONTAINER_NAME" tmux -S "$SOCK_C" \
+      new-session -d -s "$TMUX_SESSION" -c "$EXEC_WORKDIR" "$WINDOW_CMD"
+  fi
+  echo "Attaching to tmux session: $TMUX_SESSION"
+  if [[ -n "${TMUX:-}" ]]; then
+    # Inside the host tmux: show the chamber session in a window of the
+    # current host session, creating it or switching to an existing one.
+    # Attaching through podman exec uses the container's own tmux
+    # client, so host and container tmux versions never need to match.
+    HOST_SESSION="$(tmux display-message -p '#S')"
+    if tmux list-windows -t "$HOST_SESSION" -F '#{window_name}' 2>/dev/null | grep -qx -- "$TMUX_SESSION"; then
+      exec tmux select-window -t "$TMUX_SESSION"
+    fi
+    exec tmux new-window -n "$TMUX_SESSION" \
+      "podman exec -it $CONTAINER_NAME tmux -S $SOCK_C attach -d -t =$TMUX_SESSION"
+  fi
+  exec podman exec -it "$CONTAINER_NAME" tmux -S "$SOCK_C" attach -d -t "=$TMUX_SESSION"
+fi
+
+if [[ "$MODE" == "stop" ]]; then
+  if podman container exists "$CONTAINER_NAME" 2>/dev/null; then
+    # Kill the in-container tmux server first so attached podman exec
+    # clients (and host tmux windows running them) exit cleanly.
+    if podman exec "$CONTAINER_NAME" tmux -S "$SOCK_C" kill-server >/dev/null 2>&1; then
+      echo "Killed chamber tmux server"
+    fi
+    if [[ "$(podman container inspect --format '{{.State.Running}}' "$CONTAINER_NAME")" == "true" ]]; then
+      podman stop -t 1 "$CONTAINER_NAME" >/dev/null
+      echo "Stopped chamber container: $CONTAINER_NAME"
+    fi
+    podman rm "$CONTAINER_NAME" >/dev/null
+    echo "Removed chamber container: $CONTAINER_NAME"
+  else
+    echo "Error: no chamber to stop for this session (container: $CONTAINER_NAME)" >&2
+    exit 1
+  fi
+  exit 0
+fi
+
+SESSION_DIR="$SESSION_ROOT/${SLUG}-${HASH}"
+mkdir -p -- "$SESSION_DIR"
+
+chmod 700 "$SESSION_DIR"
+mkdir -p -- "$SESSION_DIR/workspace" "$SESSION_DIR/home"
+chmod 700 "$SESSION_DIR/workspace" "$SESSION_DIR/home"
+
+# Seed the chamber home with the host tmux setup so the in-container
+# tmux (used by --detach/--continue) behaves like the host one, plus
+# helpers for launching OpenCode inside chamber tmux windows. Only
+# missing files are copied, so edits made inside the chamber persist.
+HOME_DIR="$SESSION_DIR/home"
+mkdir -p -- "$HOME_DIR/.config/tmux" "$HOME_DIR/.local/bin" "$HOME_DIR/.tmux.d"
+if [[ ! -e "$HOME_DIR/.config/tmux/tmux.conf" ]]; then
+  for TMUX_CONF in "${XDG_CONFIG_HOME:-$HOME/.config}/tmux/tmux.conf" "$HOME/.tmux.conf"; do
+    if [[ -f "$TMUX_CONF" ]]; then
+      cp -- "$TMUX_CONF" "$HOME_DIR/.config/tmux/tmux.conf"
+      break
+    fi
+  done
+fi
+for TMUX_FRAGMENT in "$HOME"/.tmux.d/*.conf; do
+  if [[ ! -f "$TMUX_FRAGMENT" ]]; then
+    continue
+  fi
+  if [[ ! -e "$HOME_DIR/.tmux.d/$(basename -- "$TMUX_FRAGMENT")" ]]; then
+    cp -- "$TMUX_FRAGMENT" "$HOME_DIR/.tmux.d/"
+  fi
+done
+if [[ ! -e "$HOME_DIR/.local/bin/tmux-osc52-unwrap" ]]; then
+  UNWRAP="$(command -v tmux-osc52-unwrap || true)"
+  if [[ -n "$UNWRAP" ]]; then
+    cp -- "$UNWRAP" "$HOME_DIR/.local/bin/tmux-osc52-unwrap"
+    chmod +x "$HOME_DIR/.local/bin/tmux-osc52-unwrap"
+  fi
+fi
+if [[ ! -e "$HOME_DIR/.local/bin/chamber-opencode" ]]; then
+  printf '%s\n' \
+    '#!/bin/sh' \
+    '# Run OpenCode in this chamber, unwrapping tmux-passthrough OSC 52' \
+    '# (see tmux-osc52-unwrap) so the chamber tmux can pass clipboard' \
+    '# writes outward; fall back to a shell when OpenCode exits.' \
+    'UNWRAP=/home/opencode/.local/bin/tmux-osc52-unwrap' \
+    'if [ -x "$UNWRAP" ]; then' \
+    '  "$UNWRAP" opencode' \
+    'else' \
+    '  opencode' \
+    'fi' \
+    'exec sh' > "$HOME_DIR/.local/bin/chamber-opencode"
+  chmod +x "$HOME_DIR/.local/bin/chamber-opencode"
+fi
+if [[ ! -e "$HOME_DIR/.local/bin/chamber-new-window" ]]; then
+  printf '%s\n' \
+    '#!/bin/sh' \
+    '# Open a new window in this chamber tmux session running OpenCode' \
+    '# (used by agents inside the chamber).' \
+    'SOCK=/home/opencode/.local/state/tmux.sock' \
+    'if [ -n "${TMUX:-}" ]; then' \
+    '  exec tmux new-window -c "${1:-$PWD}" /home/opencode/.local/bin/chamber-opencode' \
+    'fi' \
+    'exec tmux -S "$SOCK" new-window -t "$(tmux -S "$SOCK" list-sessions -F "#{session_name}" 2>/dev/null | head -n 1)" -c "${1:-$PWD}" /home/opencode/.local/bin/chamber-opencode' \
+    > "$HOME_DIR/.local/bin/chamber-new-window"
+  chmod +x "$HOME_DIR/.local/bin/chamber-new-window"
+fi
+
+VOLUMES=(
+  --volume "$SESSION_DIR/workspace:/workspace"
+  --volume "$SESSION_DIR/home:/home/opencode"
+)
+
+for resolved in "${MOUNTS[@]}"; do
+  VOLUMES+=(--volume "$resolved:/workspace/$(basename -- "$resolved")")
+done
+
+echo "Session directory: $SESSION_DIR"
+echo "Workspace: $SESSION_DIR/workspace"
+echo "Container home: $SESSION_DIR/home"
+echo "Chamber container: $CONTAINER_NAME"
+
+GPU_FLAGS=()
+if (( GPU )); then
+  GPU_FLAGS=(--device nvidia.com/gpu=all --security-opt=label=disable)
+fi
+
+HOST_GATEWAY_FLAGS=()
+if (( HOST_GATEWAY )); then
+  # Podman's default rootless network resolves host.docker.internal and
+  # host.containers.internal to 10.255.255.254, an alias address netavark
+  # puts on the host loopback interface; only host services listening on
+  # all interfaces answer there. slirp4netns with allow_host_loopback maps
+  # its 10.0.2.2 alias to the host loopback instead, so 127.0.0.1-only
+  # services are reachable too; point both names at it (Podman drops its
+  # automatic entries for names passed to --add-host).
+  HOST_GATEWAY_FLAGS=(
+    --network=slirp4netns:allow_host_loopback=true
+    --add-host=host.docker.internal:10.0.2.2
+    --add-host=host.containers.internal:10.0.2.2
+  )
+fi
+
+# The implicit current directory mounts at /workspace/<basename>; start
+# the container inside it. Explicit paths keep /workspace so every mount
+# is visible. A -w/--workdir after -- always wins.
+USER_WORKDIR=0
+for arg in "${PODMAN_RUN_ARGS[@]}"; do
+  case "$arg" in
+    -w|--workdir|-w=*|--workdir=*)
+      USER_WORKDIR=1
+      ;;
+  esac
+done
+WORKDIR_FLAGS=()
+if (( ! USER_WORKDIR )); then
+  if (( IMPLICIT_PWD )); then
+    WORKDIR_FLAGS=(-w "/workspace/$(basename -- "${MOUNTS[0]}")")
+  else
+    WORKDIR_FLAGS=(--workdir /workspace)
+  fi
+fi
+
+# One chamber per session identity: refuse to launch a second one while
+# it is running, and replace the corpse of a previous run.
+if podman container exists "$CONTAINER_NAME" 2>/dev/null; then
+  if [[ "$(podman container inspect --format '{{.State.Running}}' "$CONTAINER_NAME")" == "true" ]]; then
+    echo "Error: chamber container $CONTAINER_NAME is already running" >&2
+    echo "Connect with $(basename "$0") --continue, or stop it with $(basename "$0") --stop" >&2
+    exit 1
+  fi
+  echo "Removing exited chamber container: $CONTAINER_NAME"
+  podman rm "$CONTAINER_NAME" >/dev/null
+fi
+
+if [[ -n "$CONTAINERFILE" ]]; then
+  if [[ ! -f "$CONTAINERFILE" ]]; then
+    echo "Error: Containerfile does not exist: $CONTAINERFILE" >&2
+    exit 1
+  fi
+  CONTAINERFILE="$(realpath -- "$CONTAINERFILE")"
+  CONTEXT_DIR="$(dirname -- "$CONTAINERFILE")"
+  if (( ! IMAGE_EXPLICIT )); then
+    IMAGE="chamber-$(basename -- "$CONTEXT_DIR" \
+      | sed 's/[^A-Za-z0-9._-]/-/g' | tr '[:upper:]' '[:lower:]' | cut -c1-32)"
+    if [[ -z "${IMAGE#chamber-}" || "${IMAGE#chamber-}" == "." || "${IMAGE#chamber-}" == ".." ]]; then
+      IMAGE="chamber"
+    fi
+  fi
+  echo "Building image: $IMAGE"
+  podman build -f "$CONTAINERFILE" -t "$IMAGE" "$CONTEXT_DIR"
+elif (( ADD_OPENCODE )); then
+  BASE_IMAGE="$IMAGE"
+  OVERLAY_DIR="$SESSION_DIR/overlay"
+  mkdir -p -- "$OVERLAY_DIR"
+  OVERLAY_SLUG="$(printf '%s' "${BASE_IMAGE##*/}" \
+    | tr '[:upper:]' '[:lower:]' \
+    | sed -e 's/[^a-z0-9]\+/-/g' -e 's/^-//' -e 's/-$//' \
+    | cut -c1-48)"
+  if [[ -z "$OVERLAY_SLUG" ]]; then
+    OVERLAY_SLUG="base"
+  fi
+  OVERLAY_HASH="$(printf '%s' "$BASE_IMAGE" | sha256sum | cut -c1-8)"
+  IMAGE="chamber-overlay-${OVERLAY_SLUG}-${OVERLAY_HASH}"
+
+  OVERLAY_TEMPLATE="$(cat <<'EOF'
+FROM @OPENCODE_IMAGE@ AS opencode
+FROM @BASE_IMAGE@
+# OpenCode is statically musl-linked. Keep its shared runtime out of the
+# base image's system library paths and point the loader at it instead.
+COPY --from=opencode /lib/ld-musl-x86_64.so.1 /lib/ld-musl-x86_64.so.1
+COPY --from=opencode /usr/lib/libstdc++.so.6* /usr/local/lib/opencode-musl/
+COPY --from=opencode /usr/lib/libgcc_s.so.1 /usr/local/lib/opencode-musl/
+COPY --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
+RUN ln -sfn opencode /usr/local/bin/opencode2 && \
+    printf '%s\n' '/usr/local/lib/opencode-musl' >> /etc/ld-musl-x86_64.path
+ENTRYPOINT ["opencode"]
+EOF
+)"
+  OVERLAY_TEMPLATE="${OVERLAY_TEMPLATE//@OPENCODE_IMAGE@/$OPENCODE_IMAGE}"
+  OVERLAY_TEMPLATE="${OVERLAY_TEMPLATE//@BASE_IMAGE@/$BASE_IMAGE}"
+  OVERLAY_CONTAINERFILE="$OVERLAY_DIR/Containerfile"
+  printf '%s\n' "$OVERLAY_TEMPLATE" > "$OVERLAY_CONTAINERFILE"
+
+  echo "Building image: $IMAGE (base: $BASE_IMAGE)"
+  podman build -f "$OVERLAY_CONTAINERFILE" -t "$IMAGE" "$OVERLAY_DIR"
+elif (( ! IMAGE_EXPLICIT )); then
+  # Canonical multi-stage Containerfile: build the stage for this use
+  # case (`run` for normal runs, `chamber` with tmux for --detach).
+  if [[ ! -f "$CHAMBER_CONTAINERFILE" ]]; then
+    echo "Error: built-in Containerfile not found: $CHAMBER_CONTAINERFILE" >&2
+    echo "Error: run the script from the dotfiles repo or its installed symlink, or pass --containerfile/--image" >&2
+    exit 1
+  fi
+  if [[ "$MODE" == "detach" ]]; then
+    STAGE="chamber"
+  else
+    STAGE="run"
+  fi
+  IMAGE="chamber-${STAGE}"
+  echo "Building image: $IMAGE (stage: $STAGE)"
+  podman build -q --target "$STAGE" --build-arg "OPENCODE_IMAGE=$OPENCODE_IMAGE" \
+    -t "$IMAGE" "$(dirname -- "$CHAMBER_CONTAINERFILE")" >/dev/null
+fi
+
+echo "Image: $IMAGE"
+
+# Inside tmux, OpenCode wraps clipboard writes (OSC 52) in tmux passthrough,
+# which tmux drops; unwrap them (tmux-osc52-unwrap from the tmux package) so
+# tmux's own clipboard handling sees them.
+WRAPPER=()
+if [[ -n "${TMUX:-}" && -t 0 && -t 1 ]] && command -v tmux-osc52-unwrap >/dev/null \
+  && command -v python3 >/dev/null; then
+  WRAPPER=(tmux-osc52-unwrap)
+fi
+
+RUN_ARGS=(
+  --name "$CONTAINER_NAME"
+  --userns=keep-id
+  --user "$(id -u):$(id -g)"
+  "${GPU_FLAGS[@]}"
+  "${HOST_GATEWAY_FLAGS[@]}"
+  "${VOLUMES[@]}"
+  --env HOME=/home/opencode
+  --env XDG_CONFIG_HOME=/home/opencode/.config
+  --env XDG_DATA_HOME=/home/opencode/.local/share
+  --env XDG_STATE_HOME=/home/opencode/.local/state
+  "${WORKDIR_FLAGS[@]}"
+  "${PODMAN_RUN_ARGS[@]}"
+)
+
+if [[ "$MODE" == "detach" ]]; then
+  # Headless base: keep the container alive without running OpenCode as
+  # its command; --continue drives tmux inside it via podman exec.
+  echo "Connect with: $(basename "$0") --continue"
+  podman run -d --entrypoint sleep "${RUN_ARGS[@]}" "$IMAGE" infinity >/dev/null
+  # Best-effort check that the chamber can actually host tmux sessions.
+  sleep 1
+  MISSING="$(podman exec "$CONTAINER_NAME" sh -c \
+    'command -v tmux >/dev/null || echo tmux; command -v python3 >/dev/null || echo python3' \
+    2>/dev/null || true)"
+  if [[ -n "$MISSING" ]]; then
+    echo "Warning: chamber image is missing: ${MISSING//$'\n'/ }" >&2
+    echo "Warning: --continue needs tmux in the image (and python3 for the clipboard unwrap helper); the built-in Containerfile provides both in its chamber stage" >&2
+  fi
+  exit 0
+fi
+
+exec "${WRAPPER[@]}" podman run -it "${RUN_ARGS[@]}" "$IMAGE"

@@ -2,6 +2,8 @@
 set -euo pipefail
 
 OPENCODE_IMAGE="ghcr.io/anomalyco/opencode:2.6.7"
+# Claude Code release installed by --add-claude.
+CLAUDE_VERSION="2.1.352"
 # The canonical multi-stage Containerfile is repo-only data (the installer
 # skips internal/ directories) living directly next to this script; it is
 # resolved relative to the script's real location, following the symlink
@@ -14,7 +16,7 @@ usage() {
   cat <<EOF
 Usage: $prog [OPTIONS] [PATH ...] [-- PODMAN_RUN_ARG ...]
 
-Run OpenCode in a Podman container.
+Run OpenCode (or, with --add-claude, Claude Code) in a Podman container.
 
 Chambers are built from the canonical multi-stage Containerfile that
 ships with this script in the dotfiles repo
@@ -71,15 +73,22 @@ Options:
                   tmux server, then stop and remove its container.
                   Other options are ignored; like --continue it only
                   derives the session identity from the paths.
+  --force-recreate
+                  Remove this session's existing container (even a
+                  running one) and create a new one. Without it, launching
+                  again reattaches to the existing container, for example
+                  after a crash: it is started if stopped, keeping the
+                  image and options it was created with. A detached
+                  chamber is reattached as with --continue.
   --force         Allow the implicit current directory to be the home
                   directory or one of its parents.
   --temp, --temporary
                   Store session state under /tmp instead of
                   XDG_STATE_HOME (default ~/.local/state).
   --image IMAGE   Run this raw Podman image directly, bypassing the
-                  built-in Containerfile. With --add-opencode, IMAGE is
-                  the base image to copy OpenCode into (default:
-                  $OPENCODE_IMAGE). With --containerfile, IMAGE is also
+                  built-in Containerfile. With --add-opencode or
+                  --add-claude, IMAGE is the base image to add the agent
+                  to. With --containerfile, IMAGE is also
                   the tag given to the built image (default:
                   chamber-<context-dir-name>).
   --containerfile=FILE
@@ -94,7 +103,15 @@ Options:
                   Useful for adding OpenCode to another image (for
                   example the Astral UV image). The base image must
                   provide /bin/sh. Requires --image and is mutually
-                  exclusive with --containerfile.
+                  exclusive with --containerfile and --add-claude.
+  --add-claude    Like --add-opencode, but install Claude Code
+                  $CLAUDE_VERSION (checksum verified) into --image and run
+                  that. The base image must provide /bin/sh and bash or
+                  zsh. Relaunching resumes the last conversation of the
+                  working directory. Log in inside the chamber; the login persists in
+                  the session's container home. Requires --image and is
+                  mutually exclusive with --containerfile and
+                  --add-opencode.
   --              Pass every remaining argument verbatim to podman run,
                   before the image. Use this for extra volumes, networks,
                   published ports, environment variables, and so on.
@@ -113,6 +130,7 @@ Examples:
   $prog ~/projects/myapp -- --publish 8080:8080 --network devnet
   $prog --gpu --image intelligence-chamber ~/projects/intelligence
   $prog --image ghcr.io/astral-sh/uv:python3.13-bookworm-slim --add-opencode ~/projects/myapp
+  $prog --image ghcr.io/astral-sh/uv:python3.13-bookworm-slim --add-claude ~/projects/myapp
   $prog --gpu --containerfile ~/projects/intelligence/chamber/Containerfile --image intelligence-chamber ~/projects/intelligence
 EOF
 }
@@ -123,11 +141,13 @@ MODE="run"
 GPU=0
 HOST_GATEWAY=0
 FORCE=0
+FORCE_RECREATE=0
 TEMPORARY=0
 IMAGE="$OPENCODE_IMAGE"
 IMAGE_EXPLICIT=0
 CONTAINERFILE=""
 ADD_OPENCODE=0
+ADD_CLAUDE=0
 while (( $# > 0 )); do
   case "$1" in
     -h|--help)
@@ -158,6 +178,10 @@ while (( $# > 0 )); do
       FORCE=1
       shift
       ;;
+    --force-recreate)
+      FORCE_RECREATE=1
+      shift
+      ;;
     --temp|--temporary)
       TEMPORARY=1
       shift
@@ -181,6 +205,10 @@ while (( $# > 0 )); do
       ;;
     --add-opencode)
       ADD_OPENCODE=1
+      shift
+      ;;
+    --add-claude)
+      ADD_CLAUDE=1
       shift
       ;;
     --)
@@ -209,19 +237,31 @@ if [[ "$MODE" == "continue" || "$MODE" == "stop" ]]; then
 fi
 
 if (( IS_LAUNCH )); then
-  if (( ADD_OPENCODE )) && [[ -n "$CONTAINERFILE" ]]; then
-    echo "Error: --add-opencode and --containerfile are mutually exclusive" >&2
+  if (( ADD_OPENCODE && ADD_CLAUDE )); then
+    echo "Error: --add-opencode and --add-claude are mutually exclusive" >&2
     exit 1
   fi
 
-  if (( ADD_OPENCODE )) && (( ! IMAGE_EXPLICIT )); then
-    echo "Error: --add-opencode requires --image" >&2
-    exit 1
+  ADD_FLAG=""
+  if (( ADD_OPENCODE )); then
+    ADD_FLAG="--add-opencode"
+  elif (( ADD_CLAUDE )); then
+    ADD_FLAG="--add-claude"
   fi
 
-  if (( ADD_OPENCODE )) && [[ ! "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]]; then
-    echo "Error: invalid image reference: $IMAGE" >&2
-    exit 1
+  if [[ -n "$ADD_FLAG" ]]; then
+    if [[ -n "$CONTAINERFILE" ]]; then
+      echo "Error: $ADD_FLAG and --containerfile are mutually exclusive" >&2
+      exit 1
+    fi
+    if (( ! IMAGE_EXPLICIT )); then
+      echo "Error: $ADD_FLAG requires --image" >&2
+      exit 1
+    fi
+    if [[ ! "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]]; then
+      echo "Error: invalid image reference: $IMAGE" >&2
+      exit 1
+    fi
   fi
 
   if (( HOST_GATEWAY )); then
@@ -318,7 +358,9 @@ TMUX_SESSION="chamber-${SLUG//./-}-${HASH}"
 # are removed on bootstrap) and is visible on the host side as well.
 SOCK_C="/home/opencode/.local/state/tmux.sock"
 
-if [[ "$MODE" == "continue" ]]; then
+# Start this session's container if needed and attach to the tmux session
+# inside it. Does not return.
+attach_chamber() {
   if ! podman container exists "$CONTAINER_NAME" 2>/dev/null; then
     echo "Error: no chamber container $CONTAINER_NAME for this session; launch one with $(basename "$0") --detach first" >&2
     exit 1
@@ -343,9 +385,15 @@ if [[ "$MODE" == "continue" ]]; then
     podman exec "$CONTAINER_NAME" rm -f -- "$SOCK_C"
   fi
   if ! podman exec "$CONTAINER_NAME" tmux -S "$SOCK_C" has-session -t "=$TMUX_SESSION" 2>/dev/null; then
-    WINDOW_CMD="sh -c 'opencode; exec sh'"
-    if podman exec "$CONTAINER_NAME" test -x /home/opencode/.local/bin/chamber-opencode; then
-      WINDOW_CMD=/home/opencode/.local/bin/chamber-opencode
+    AGENT="$(podman exec "$CONTAINER_NAME" sh -c 'echo "${CHAMBER_AGENT:-opencode}"')"
+    WINDOW_CMD="sh -c '$AGENT; exec sh'"
+    if podman exec "$CONTAINER_NAME" test -x "/home/opencode/.local/bin/chamber-$AGENT"; then
+      WINDOW_CMD="/home/opencode/.local/bin/chamber-$AGENT"
+    fi
+    # The first window resumes the last conversation; windows opened later
+    # by chamber-new-window start new ones.
+    if podman exec "$CONTAINER_NAME" sh -c 'command -v chamber-claude-entry >/dev/null'; then
+      WINDOW_CMD="sh -c 'chamber-claude-entry; exec sh'"
     fi
     echo "Creating tmux session: $TMUX_SESSION"
     podman exec "$CONTAINER_NAME" tmux -S "$SOCK_C" \
@@ -365,6 +413,10 @@ if [[ "$MODE" == "continue" ]]; then
       "podman exec -it $CONTAINER_NAME tmux -S $SOCK_C attach -d -t =$TMUX_SESSION"
   fi
   exec podman exec -it "$CONTAINER_NAME" tmux -S "$SOCK_C" attach -d -t "=$TMUX_SESSION"
+}
+
+if [[ "$MODE" == "continue" ]]; then
+  attach_chamber
 fi
 
 if [[ "$MODE" == "stop" ]]; then
@@ -438,16 +490,28 @@ if [[ ! -e "$HOME_DIR/.local/bin/chamber-opencode" ]]; then
     'exec sh' > "$HOME_DIR/.local/bin/chamber-opencode"
   chmod +x "$HOME_DIR/.local/bin/chamber-opencode"
 fi
-if [[ ! -e "$HOME_DIR/.local/bin/chamber-new-window" ]]; then
+if [[ ! -e "$HOME_DIR/.local/bin/chamber-claude" ]]; then
   printf '%s\n' \
     '#!/bin/sh' \
-    '# Open a new window in this chamber tmux session running OpenCode' \
+    '# Run Claude Code in this chamber; fall back to a shell when it exits.' \
+    'claude' \
+    'exec sh' > "$HOME_DIR/.local/bin/chamber-claude"
+  chmod +x "$HOME_DIR/.local/bin/chamber-claude"
+fi
+# Regenerate the OpenCode-only version of chamber-new-window left in
+# existing session homes.
+if [[ ! -e "$HOME_DIR/.local/bin/chamber-new-window" ]] \
+  || grep -q 'chamber tmux session running OpenCode$' "$HOME_DIR/.local/bin/chamber-new-window"; then
+  printf '%s\n' \
+    '#!/bin/sh' \
+    '# Open a new window in this chamber tmux session running its agent' \
     '# (used by agents inside the chamber).' \
     'SOCK=/home/opencode/.local/state/tmux.sock' \
+    'AGENT=/home/opencode/.local/bin/chamber-${CHAMBER_AGENT:-opencode}' \
     'if [ -n "${TMUX:-}" ]; then' \
-    '  exec tmux new-window -c "${1:-$PWD}" /home/opencode/.local/bin/chamber-opencode' \
+    '  exec tmux new-window -c "${1:-$PWD}" "$AGENT"' \
     'fi' \
-    'exec tmux -S "$SOCK" new-window -t "$(tmux -S "$SOCK" list-sessions -F "#{session_name}" 2>/dev/null | head -n 1)" -c "${1:-$PWD}" /home/opencode/.local/bin/chamber-opencode' \
+    'exec tmux -S "$SOCK" new-window -t "$(tmux -S "$SOCK" list-sessions -F "#{session_name}" 2>/dev/null | head -n 1)" -c "${1:-$PWD}" "$AGENT"' \
     > "$HOME_DIR/.local/bin/chamber-new-window"
   chmod +x "$HOME_DIR/.local/bin/chamber-new-window"
 fi
@@ -507,16 +571,55 @@ if (( ! USER_WORKDIR )); then
   fi
 fi
 
-# One chamber per session identity: refuse to launch a second one while
-# it is running, and replace the corpse of a previous run.
+# Inside tmux, OpenCode wraps clipboard writes (OSC 52) in tmux passthrough,
+# which tmux drops; unwrap them (tmux-osc52-unwrap from the tmux package) so
+# tmux's own clipboard handling sees them.
+WRAPPER=()
+if [[ -n "${TMUX:-}" && -t 0 && -t 1 ]] && command -v tmux-osc52-unwrap >/dev/null \
+  && command -v python3 >/dev/null; then
+  WRAPPER=(tmux-osc52-unwrap)
+fi
+
+# One chamber per session identity: an existing container is reattached
+# rather than replaced, unless --force-recreate asks for a new one.
 if podman container exists "$CONTAINER_NAME" 2>/dev/null; then
-  if [[ "$(podman container inspect --format '{{.State.Running}}' "$CONTAINER_NAME")" == "true" ]]; then
-    echo "Error: chamber container $CONTAINER_NAME is already running" >&2
-    echo "Connect with $(basename "$0") --continue, or stop it with $(basename "$0") --stop" >&2
-    exit 1
+  if (( FORCE_RECREATE )); then
+    echo "Removing chamber container: $CONTAINER_NAME"
+    podman rm -f -t 1 "$CONTAINER_NAME" >/dev/null
+  else
+    # Reattaching must not silently hand out a different agent than asked.
+    EXISTING_AGENT="$(podman container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME" \
+      | sed -n 's/^CHAMBER_AGENT=//p')"
+    if { (( ADD_CLAUDE )) && [[ "$EXISTING_AGENT" != "claude" ]]; } \
+      || { (( ADD_OPENCODE )) && [[ "$EXISTING_AGENT" == "claude" ]]; }; then
+      echo "Error: chamber container $CONTAINER_NAME runs a different agent; pass --force-recreate to replace it" >&2
+      exit 1
+    fi
+
+    echo "Reusing chamber container: $CONTAINER_NAME (pass --force-recreate to apply a new image or options)"
+    RUNNING="$(podman container inspect --format '{{.State.Running}}' "$CONTAINER_NAME")"
+
+    # Detached chambers are the ones kept alive by 'sleep infinity'.
+    if [[ "$(podman container inspect --format '{{.Config.Cmd}}' "$CONTAINER_NAME")" == "[infinity]" ]]; then
+      if [[ "$MODE" == "run" ]]; then
+        attach_chamber
+      fi
+      if [[ "$RUNNING" != "true" ]]; then
+        podman start "$CONTAINER_NAME" >/dev/null
+      fi
+      echo "Connect with: $(basename "$0") --continue"
+      exit 0
+    fi
+
+    if [[ "$MODE" == "detach" ]]; then
+      echo "Error: chamber container $CONTAINER_NAME is not a detached chamber; pass --force-recreate to replace it" >&2
+      exit 1
+    fi
+    if [[ "$RUNNING" == "true" ]]; then
+      exec "${WRAPPER[@]}" podman attach "$CONTAINER_NAME"
+    fi
+    exec "${WRAPPER[@]}" podman start --attach --interactive "$CONTAINER_NAME"
   fi
-  echo "Removing exited chamber container: $CONTAINER_NAME"
-  podman rm "$CONTAINER_NAME" >/dev/null
 fi
 
 if [[ -n "$CONTAINERFILE" ]]; then
@@ -535,7 +638,7 @@ if [[ -n "$CONTAINERFILE" ]]; then
   fi
   echo "Building image: $IMAGE"
   podman build -f "$CONTAINERFILE" -t "$IMAGE" "$CONTEXT_DIR"
-elif (( ADD_OPENCODE )); then
+elif (( ADD_OPENCODE || ADD_CLAUDE )); then
   BASE_IMAGE="$IMAGE"
   OVERLAY_DIR="$SESSION_DIR/overlay"
   mkdir -p -- "$OVERLAY_DIR"
@@ -547,9 +650,14 @@ elif (( ADD_OPENCODE )); then
     OVERLAY_SLUG="base"
   fi
   OVERLAY_HASH="$(printf '%s' "$BASE_IMAGE" | sha256sum | cut -c1-8)"
-  IMAGE="chamber-overlay-${OVERLAY_SLUG}-${OVERLAY_HASH}"
+  if (( ADD_CLAUDE )); then
+    IMAGE="chamber-claude-overlay-${OVERLAY_SLUG}-${OVERLAY_HASH}"
+  else
+    IMAGE="chamber-overlay-${OVERLAY_SLUG}-${OVERLAY_HASH}"
+  fi
 
-  OVERLAY_TEMPLATE="$(cat <<'EOF'
+  if (( ADD_OPENCODE )); then
+    OVERLAY_TEMPLATE="$(cat <<'EOF'
 FROM @OPENCODE_IMAGE@ AS opencode
 FROM @BASE_IMAGE@
 # OpenCode is statically musl-linked. Keep its shared runtime out of the
@@ -563,7 +671,56 @@ RUN ln -sfn opencode /usr/local/bin/opencode2 && \
 ENTRYPOINT ["opencode"]
 EOF
 )"
+  else
+    # Relaunching a chamber should pick its conversation back up. Claude
+    # keeps transcripts per working directory in the persistent home, and
+    # --continue fails when there is none, so check before passing it.
+    cat > "$OVERLAY_DIR/chamber-claude-entry" <<'EOF'
+#!/bin/sh
+project="$(pwd | sed 's/[^A-Za-z0-9]/-/g')"
+if [ "$#" -eq 0 ] && grep -qs '"type":"assistant"' \
+  "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$project"/*.jsonl; then
+  exec claude --continue
+fi
+exec claude "$@"
+EOF
+    # The release to download depends on the base image's architecture and
+    # libc, so probe those first; fetching happens in a throwaway stage so
+    # the base image needs neither curl nor any other download tool.
+    OVERLAY_TEMPLATE="$(cat <<'EOF'
+FROM @BASE_IMAGE@ AS probe
+USER 0
+RUN command -v bash >/dev/null || command -v zsh >/dev/null \
+    || { echo "Claude Code needs bash or zsh in the base image" >&2; exit 1; }
+RUN case "$(uname -m)" in \
+      x86_64) platform=linux-x64 ;; \
+      aarch64|arm64) platform=linux-arm64 ;; \
+      *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    if ldd /bin/sh 2>&1 | grep -q musl; then platform="$platform-musl"; fi; \
+    echo "$platform" > /tmp/claude-platform
+
+FROM docker.io/library/alpine:3.22 AS claude
+RUN apk add --no-cache curl jq
+COPY --from=probe /tmp/claude-platform /tmp/claude-platform
+RUN set -eu; \
+    platform="$(cat /tmp/claude-platform)"; \
+    url=https://downloads.claude.ai/claude-code-releases/@CLAUDE_VERSION@; \
+    checksum="$(curl -fsSL "$url/manifest.json" | jq -er --arg p "$platform" '.platforms[$p].checksum')"; \
+    curl -fsSL -o /claude "$url/$platform/claude"; \
+    echo "$checksum  /claude" | sha256sum -c -; \
+    chmod 755 /claude
+
+FROM @BASE_IMAGE@
+COPY --from=claude /claude /usr/local/bin/claude
+COPY --chmod=755 chamber-claude-entry /usr/local/bin/chamber-claude-entry
+ENV CHAMBER_AGENT=claude DISABLE_AUTOUPDATER=1
+ENTRYPOINT ["chamber-claude-entry"]
+EOF
+)"
+  fi
   OVERLAY_TEMPLATE="${OVERLAY_TEMPLATE//@OPENCODE_IMAGE@/$OPENCODE_IMAGE}"
+  OVERLAY_TEMPLATE="${OVERLAY_TEMPLATE//@CLAUDE_VERSION@/$CLAUDE_VERSION}"
   OVERLAY_TEMPLATE="${OVERLAY_TEMPLATE//@BASE_IMAGE@/$BASE_IMAGE}"
   OVERLAY_CONTAINERFILE="$OVERLAY_DIR/Containerfile"
   printf '%s\n' "$OVERLAY_TEMPLATE" > "$OVERLAY_CONTAINERFILE"
@@ -590,15 +747,6 @@ elif (( ! IMAGE_EXPLICIT )); then
 fi
 
 echo "Image: $IMAGE"
-
-# Inside tmux, OpenCode wraps clipboard writes (OSC 52) in tmux passthrough,
-# which tmux drops; unwrap them (tmux-osc52-unwrap from the tmux package) so
-# tmux's own clipboard handling sees them.
-WRAPPER=()
-if [[ -n "${TMUX:-}" && -t 0 && -t 1 ]] && command -v tmux-osc52-unwrap >/dev/null \
-  && command -v python3 >/dev/null; then
-  WRAPPER=(tmux-osc52-unwrap)
-fi
 
 RUN_ARGS=(
   --name "$CONTAINER_NAME"

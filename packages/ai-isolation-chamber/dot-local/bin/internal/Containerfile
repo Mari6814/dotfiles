@@ -1,36 +1,49 @@
-# Canonical multi-stage Containerfile for ai-isolation-chamber.
+# Canonical Containerfile for ai-isolation-chamber.
 #
-# ai-isolation-chamber always builds from this file, selecting the stage
-# for the use case:
-#   - normal runs (--temp/--gpu/etc., no mode flag):  --target run
-#   - --detach / --continue / --stop:                --target chamber
-#   - --claude without --image:                      --target claude-base
-#     (Claude Code itself is added on top by the script)
+# Every chamber without its own --image/--containerfile is built from this
+# file: one Debian image with both OpenCode (the default) and Claude Code
+# (--claude), used for normal and detached runs alike.
 #
-# OPENCODE_IMAGE is passed as a --build-arg by the script, so the pin
-# lives there (packages/ai-isolation-chamber/dot-local/bin/
-# ai-isolation-chamber); the default below only matters for manual
-# podman builds.
+# The script passes OPENCODE_IMAGE and CLAUDE_VERSION as --build-arg, so the
+# pins live there (packages/ai-isolation-chamber/dot-local/bin/
+# ai-isolation-chamber); the defaults below only matter for manual podman
+# builds.
 #
 # Edit this file in your dotfiles to customize every chamber (extra
 # packages, tools, config). Use `ai-isolation-chamber --containerfile
 # FILE` to replace it for a single project instead.
 
-ARG OPENCODE_IMAGE=ghcr.io/anomalyco/opencode:2.5.1
+ARG OPENCODE_IMAGE=ghcr.io/anomalyco/opencode:2.6.7
+ARG CLAUDE_VERSION=2.1.352
 
-# `run`: plain OpenCode, for normal interactive chambers.
-FROM ${OPENCODE_IMAGE} AS run
+FROM ${OPENCODE_IMAGE} AS opencode
 
-# `chamber`: headless chambers (--detach/--continue) — OpenCode plus
-# tmux (the in-container tmux server) and python3, needed by the seeded
-# tmux-osc52-unwrap helper so clipboard writes can bubble out to the
-# host layer.
-FROM ${OPENCODE_IMAGE} AS chamber
-RUN apk add --no-cache tmux python3
+FROM docker.io/library/alpine:3.22 AS claude
+ARG CLAUDE_VERSION
+RUN apk add --no-cache curl jq
+RUN set -eu; \
+    case "$(uname -m)" in \
+      x86_64) platform=linux-x64 ;; \
+      aarch64|arm64) platform=linux-arm64 ;; \
+      *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    url="https://downloads.claude.ai/claude-code-releases/$CLAUDE_VERSION"; \
+    checksum="$(curl -fsSL "$url/manifest.json" | jq -er --arg p "$platform" '.platforms[$p].checksum')"; \
+    curl -fsSL -o /claude "$url/$platform/claude"; \
+    echo "$checksum  /claude" | sha256sum -c -; \
+    chmod 755 /claude
 
-# `claude-base`: base of --claude chambers, both normal and headless.
-FROM docker.io/library/debian:bookworm-slim AS claude-base
+FROM docker.io/library/debian:bookworm-slim AS chamber
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git python3 ripgrep tmux \
-    && rm -rf /var/lib/apt/lists/*
-ENV LANG=C.UTF-8
+    && apt-get install -y --no-install-recommends ca-certificates curl git python3 ripgrep tmux
+# OpenCode is statically musl-linked. Keep its shared runtime out of the
+# system library paths and point the musl loader at it instead.
+COPY --from=opencode /lib/ld-musl-*.so.1 /lib/
+COPY --from=opencode /usr/lib/libstdc++.so.6* /usr/lib/libgcc_s.so.1 /usr/local/lib/opencode-musl/
+COPY --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
+RUN ln -s opencode /usr/local/bin/opencode2 \
+    && echo /usr/local/lib/opencode-musl > "/etc/ld-musl-$(uname -m).path"
+COPY --from=claude /claude /usr/local/bin/claude
+COPY --chmod=755 chamber-claude-entry /usr/local/bin/chamber-claude-entry
+ENV LANG=C.UTF-8 DISABLE_AUTOUPDATER=1 BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+ENTRYPOINT ["opencode"]

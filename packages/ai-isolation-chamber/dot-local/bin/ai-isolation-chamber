@@ -2,9 +2,9 @@
 set -euo pipefail
 
 OPENCODE_IMAGE="ghcr.io/anomalyco/opencode:2.6.7"
-# Claude Code release installed by --add-claude.
+# Claude Code release in the built-in image and installed by --add-*.
 CLAUDE_VERSION="2.1.352"
-# The canonical multi-stage Containerfile is repo-only data (the installer
+# The canonical Containerfile is repo-only data (the installer
 # skips internal/ directories) living directly next to this script; it is
 # resolved relative to the script's real location, following the symlink
 # the installer creates.
@@ -18,13 +18,13 @@ Usage: $prog [OPTIONS] [PATH ...] [-- PODMAN_RUN_ARG ...]
 
 Run OpenCode (or, with --claude, Claude Code) in a Podman container.
 
-Chambers are built from the canonical multi-stage Containerfile that
-ships with this script in the dotfiles repo
+Chambers are built from the canonical Containerfile that ships with
+this script in the dotfiles repo
 (packages/ai-isolation-chamber/dot-local/bin/internal/Containerfile):
-normal runs use its 'run' stage (plain OpenCode), --detach/--continue
-use its 'chamber' stage (OpenCode + tmux + python3). Edit that file to
-customize every chamber; --containerfile replaces it for one project;
---image runs a raw image directly.
+Debian with git, tmux, python3, OpenCode and Claude Code. OpenCode runs
+by default, Claude Code with --claude. Edit that file to customize every
+chamber; --containerfile replaces it for one project; --image runs a raw
+image directly.
 
 Arguments:
   PATH            Existing directories or files to mount under
@@ -56,9 +56,7 @@ Options:
                   (~/.tmux.conf or XDG, ~/.tmux.d) and
                   tmux-osc52-unwrap, so the in-container tmux behaves
                   like the host one and clipboard writes bubble out to
-                  the layer that can reach a real clipboard. Built from
-                  the 'chamber' stage of the built-in Containerfile,
-                  which provides tmux and python3.
+                  the layer that can reach a real clipboard.
   -c, --continue  Connect to this session's chamber: start the
                   container if stopped, create (or reuse) the
                   deterministic tmux session inside it -- its first
@@ -98,26 +96,21 @@ Options:
                   containing the Containerfile. Layers are cached, so
                   rebuilding is incremental. For --detach the built
                   image must provide tmux itself.
-  --add-opencode  Build a temporary image from --image, copy OpenCode
-                  into it from the default OpenCode image, and run that.
-                  Useful for adding OpenCode to another image (for
-                  example the Astral UV image). The base image must
-                  provide /bin/sh. Requires --image and is mutually
-                  exclusive with --containerfile and --add-claude.
-  --claude        Run Claude Code instead of OpenCode. Without --image,
-                  it is added to the 'claude-base' stage of the built-in
-                  Containerfile (Debian with git, tmux and python3, so
-                  --detach works). With --image, same as --add-claude.
-                  Mutually exclusive with --containerfile and
-                  --add-opencode.
-  --add-claude    Like --add-opencode, but install Claude Code
-                  $CLAUDE_VERSION (checksum verified) into --image and run
-                  that. The base image must provide /bin/sh and bash or
-                  zsh. Relaunching resumes the last conversation of the
-                  working directory. Log in inside the chamber; the login persists in
-                  the session's container home. Requires --image and is
-                  mutually exclusive with --containerfile and
-                  --add-opencode.
+  --add-opencode  Build a temporary image from --image with both OpenCode
+                  (copied from the default OpenCode image) and Claude
+                  Code $CLAUDE_VERSION (checksum verified) added, and run
+                  OpenCode. Useful for example with the Astral UV image.
+                  The base image must provide /bin/sh. Requires --image
+                  and is mutually exclusive with --containerfile,
+                  --add-claude and --claude.
+  --claude        Run Claude Code instead of OpenCode. With --image,
+                  same as --add-claude. Relaunching resumes the last
+                  conversation of the working directory. Mutually
+                  exclusive with --containerfile and --add-opencode.
+  --add-claude    Like --add-opencode, but run Claude Code. The base image
+                  must also provide bash or zsh. Log in inside the
+                  chamber; the login persists in the session's container
+                  home.
   --              Pass every remaining argument verbatim to podman run,
                   before the image. Use this for extra volumes, networks,
                   published ports, environment variables, and so on.
@@ -294,9 +287,9 @@ if (( IS_LAUNCH )); then
   fi
 fi
 
-# From here on --claude is --add-claude; without --image the base image is
-# built from the built-in Containerfile below.
-if (( CLAUDE )); then
+# With --image, --claude is --add-claude; without it, the built-in image
+# already has Claude Code and only needs to be told to run it.
+if (( CLAUDE && IMAGE_EXPLICIT )); then
   ADD_CLAUDE=1
 fi
 
@@ -394,7 +387,7 @@ attach_chamber() {
     podman start "$CONTAINER_NAME" >/dev/null
   fi
   if ! podman exec "$CONTAINER_NAME" sh -c 'command -v tmux >/dev/null'; then
-    echo "Error: chamber image has no tmux, which --continue needs; launch the chamber with an image that has tmux (the built-in Containerfile provides it in its chamber stage)" >&2
+    echo "Error: chamber image has no tmux, which --continue needs; launch the chamber with an image that has tmux (the built-in image does)" >&2
     exit 1
   fi
   if (( IMPLICIT_PWD )); then
@@ -416,7 +409,8 @@ attach_chamber() {
     fi
     # The first window resumes the last conversation; windows opened later
     # by chamber-new-window start new ones.
-    if podman exec "$CONTAINER_NAME" sh -c 'command -v chamber-claude-entry >/dev/null'; then
+    if [[ "$AGENT" == "claude" ]] \
+      && podman exec "$CONTAINER_NAME" sh -c 'command -v chamber-claude-entry >/dev/null'; then
       WINDOW_CMD="sh -c 'chamber-claude-entry; exec sh'"
     fi
     echo "Creating tmux session: $TMUX_SESSION"
@@ -614,7 +608,7 @@ if podman container exists "$CONTAINER_NAME" 2>/dev/null; then
     # Reattaching must not silently hand out a different agent than asked.
     EXISTING_AGENT="$(podman container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME" \
       | sed -n 's/^CHAMBER_AGENT=//p')"
-    if { (( ADD_CLAUDE )) && [[ "$EXISTING_AGENT" != "claude" ]]; } \
+    if { (( ADD_CLAUDE || CLAUDE )) && [[ "$EXISTING_AGENT" != "claude" ]]; } \
       || { (( ADD_OPENCODE )) && [[ "$EXISTING_AGENT" == "claude" ]]; }; then
       echo "Error: chamber container $CONTAINER_NAME runs a different agent; pass --force-recreate to replace it" >&2
       exit 1
@@ -664,12 +658,6 @@ if [[ -n "$CONTAINERFILE" ]]; then
   podman build -f "$CONTAINERFILE" -t "$IMAGE" "$CONTEXT_DIR"
 elif (( ADD_OPENCODE || ADD_CLAUDE )); then
   BASE_IMAGE="$IMAGE"
-  if (( ! IMAGE_EXPLICIT )); then
-    BASE_IMAGE="localhost/chamber-claude-base"
-    echo "Building image: $BASE_IMAGE (stage: claude-base)"
-    podman build -q --target claude-base -t "$BASE_IMAGE" \
-      "$(dirname -- "$CHAMBER_CONTAINERFILE")" >/dev/null
-  fi
   OVERLAY_DIR="$SESSION_DIR/overlay"
   mkdir -p -- "$OVERLAY_DIR"
   OVERLAY_SLUG="$(printf '%s' "${BASE_IMAGE##*/}" \
@@ -680,48 +668,19 @@ elif (( ADD_OPENCODE || ADD_CLAUDE )); then
     OVERLAY_SLUG="base"
   fi
   OVERLAY_HASH="$(printf '%s' "$BASE_IMAGE" | sha256sum | cut -c1-8)"
-  if (( ADD_CLAUDE )); then
-    IMAGE="chamber-claude-overlay-${OVERLAY_SLUG}-${OVERLAY_HASH}"
-  else
-    IMAGE="chamber-overlay-${OVERLAY_SLUG}-${OVERLAY_HASH}"
-  fi
+  IMAGE="chamber-overlay-${OVERLAY_SLUG}-${OVERLAY_HASH}"
 
-  if (( ADD_OPENCODE )); then
-    OVERLAY_TEMPLATE="$(cat <<'EOF'
+  # Both agents are added; which one starts is chosen at container creation.
+  cp -- "$(dirname -- "$CHAMBER_CONTAINERFILE")/chamber-claude-entry" "$OVERLAY_DIR/"
+
+  # The Claude Code release to download depends on the base image's
+  # architecture and libc, so probe those first; fetching happens in a
+  # throwaway stage so the base image needs no download tool.
+  OVERLAY_TEMPLATE="$(cat <<'EOF'
 FROM @OPENCODE_IMAGE@ AS opencode
-FROM @BASE_IMAGE@
-# OpenCode is statically musl-linked. Keep its shared runtime out of the
-# base image's system library paths and point the loader at it instead.
-COPY --from=opencode /lib/ld-musl-x86_64.so.1 /lib/ld-musl-x86_64.so.1
-COPY --from=opencode /usr/lib/libstdc++.so.6* /usr/local/lib/opencode-musl/
-COPY --from=opencode /usr/lib/libgcc_s.so.1 /usr/local/lib/opencode-musl/
-COPY --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
-RUN ln -sfn opencode /usr/local/bin/opencode2 && \
-    printf '%s\n' '/usr/local/lib/opencode-musl' >> /etc/ld-musl-x86_64.path
-ENTRYPOINT ["opencode"]
-EOF
-)"
-  else
-    # Relaunching a chamber should pick its conversation back up. Claude
-    # keeps transcripts per working directory in the persistent home, and
-    # --continue fails when there is none, so check before passing it.
-    cat > "$OVERLAY_DIR/chamber-claude-entry" <<'EOF'
-#!/bin/sh
-project="$(pwd | sed 's/[^A-Za-z0-9]/-/g')"
-if [ "$#" -eq 0 ] && grep -qs '"type":"assistant"' \
-  "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$project"/*.jsonl; then
-  exec claude --continue
-fi
-exec claude "$@"
-EOF
-    # The release to download depends on the base image's architecture and
-    # libc, so probe those first; fetching happens in a throwaway stage so
-    # the base image needs neither curl nor any other download tool.
-    OVERLAY_TEMPLATE="$(cat <<'EOF'
+
 FROM @BASE_IMAGE@ AS probe
 USER 0
-RUN command -v bash >/dev/null || command -v zsh >/dev/null \
-    || { echo "Claude Code needs bash or zsh in the base image" >&2; exit 1; }
 RUN case "$(uname -m)" in \
       x86_64) platform=linux-x64 ;; \
       aarch64|arm64) platform=linux-arm64 ;; \
@@ -742,12 +701,29 @@ RUN set -eu; \
     chmod 755 /claude
 
 FROM @BASE_IMAGE@
+USER 0
+# OpenCode is statically musl-linked. Keep its shared runtime out of the
+# base image's system library paths and point the musl loader at it
+# instead. A musl base without a path file relies on the loader's default
+# paths, which have to be kept when creating one.
+COPY --from=opencode /lib/ld-musl-*.so.1 /lib/
+COPY --from=opencode /usr/lib/libstdc++.so.6* /usr/lib/libgcc_s.so.1 /usr/local/lib/opencode-musl/
+COPY --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
+RUN ln -sfn opencode /usr/local/bin/opencode2; \
+    paths="/etc/ld-musl-$(uname -m).path"; \
+    if [ ! -e "$paths" ] && ldd /bin/sh 2>&1 | grep -q musl; then \
+      printf '%s\n' /lib /usr/local/lib /usr/lib > "$paths"; \
+    fi; \
+    echo /usr/local/lib/opencode-musl >> "$paths"
 COPY --from=claude /claude /usr/local/bin/claude
 COPY --chmod=755 chamber-claude-entry /usr/local/bin/chamber-claude-entry
-ENV CHAMBER_AGENT=claude DISABLE_AUTOUPDATER=1
-ENTRYPOINT ["chamber-claude-entry"]
+ENV DISABLE_AUTOUPDATER=1 BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+ENTRYPOINT ["opencode"]
 EOF
 )"
+  if (( ADD_CLAUDE )); then
+    # Claude Code cannot run its shell tool without one of these.
+    OVERLAY_TEMPLATE+=$'\nRUN command -v bash >/dev/null || command -v zsh >/dev/null \\\n    || { echo "Claude Code needs bash or zsh in the base image" >&2; exit 1; }'
   fi
   OVERLAY_TEMPLATE="${OVERLAY_TEMPLATE//@OPENCODE_IMAGE@/$OPENCODE_IMAGE}"
   OVERLAY_TEMPLATE="${OVERLAY_TEMPLATE//@CLAUDE_VERSION@/$CLAUDE_VERSION}"
@@ -758,25 +734,31 @@ EOF
   echo "Building image: $IMAGE (base: $BASE_IMAGE)"
   podman build -f "$OVERLAY_CONTAINERFILE" -t "$IMAGE" "$OVERLAY_DIR"
 elif (( ! IMAGE_EXPLICIT )); then
-  # Canonical multi-stage Containerfile: build the stage for this use
-  # case (`run` for normal runs, `chamber` with tmux for --detach).
+  # Canonical Containerfile, shared by all chambers without their own image.
   if [[ ! -f "$CHAMBER_CONTAINERFILE" ]]; then
     echo "Error: built-in Containerfile not found: $CHAMBER_CONTAINERFILE" >&2
     echo "Error: run the script from the dotfiles repo or its installed symlink, or pass --containerfile/--image" >&2
     exit 1
   fi
-  if [[ "$MODE" == "detach" ]]; then
-    STAGE="chamber"
-  else
-    STAGE="run"
-  fi
-  IMAGE="chamber-${STAGE}"
-  echo "Building image: $IMAGE (stage: $STAGE)"
-  podman build -q --target "$STAGE" --build-arg "OPENCODE_IMAGE=$OPENCODE_IMAGE" \
+  IMAGE="chamber-default"
+  echo "Building image: $IMAGE"
+  podman build -q --build-arg "OPENCODE_IMAGE=$OPENCODE_IMAGE" \
+    --build-arg "CLAUDE_VERSION=$CLAUDE_VERSION" \
     -t "$IMAGE" "$(dirname -- "$CHAMBER_CONTAINERFILE")" >/dev/null
 fi
 
 echo "Image: $IMAGE"
+
+# The built-in and --add-* images hold both agents; pick Claude Code here. A
+# detached chamber overrides the entrypoint again and only uses the
+# variable.
+AGENT_FLAGS=()
+if (( CLAUDE || ADD_CLAUDE )); then
+  AGENT_FLAGS=(--env CHAMBER_AGENT=claude)
+  if [[ "$MODE" == "run" ]]; then
+    AGENT_FLAGS+=(--entrypoint chamber-claude-entry)
+  fi
+fi
 
 RUN_ARGS=(
   --name "$CONTAINER_NAME"
@@ -790,6 +772,7 @@ RUN_ARGS=(
   --env XDG_DATA_HOME=/home/opencode/.local/share
   --env XDG_STATE_HOME=/home/opencode/.local/state
   "${WORKDIR_FLAGS[@]}"
+  "${AGENT_FLAGS[@]}"
   "${PODMAN_RUN_ARGS[@]}"
 )
 
@@ -805,7 +788,7 @@ if [[ "$MODE" == "detach" ]]; then
     2>/dev/null || true)"
   if [[ -n "$MISSING" ]]; then
     echo "Warning: chamber image is missing: ${MISSING//$'\n'/ }" >&2
-    echo "Warning: --continue needs tmux in the image (and python3 for the clipboard unwrap helper); the built-in Containerfile provides both in its chamber stage" >&2
+    echo "Warning: --continue needs tmux in the image (and python3 for the clipboard unwrap helper); the built-in image provides both" >&2
   fi
   exit 0
 fi

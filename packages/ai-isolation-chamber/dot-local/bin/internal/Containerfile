@@ -4,6 +4,8 @@
 # for the use case:
 #   - normal runs (--temp/--gpu/etc., no mode flag):  --target run
 #   - --detach / --continue / --stop:                --target chamber
+#   - --claude without --image:                      --target claude-base
+#     (Claude Code itself is added on top by the script)
 #
 # OPENCODE_IMAGE is passed as a --build-arg by the script, so the pin
 # lives there (packages/ai-isolation-chamber/dot-local/bin/
@@ -25,3 +27,10 @@ FROM ${OPENCODE_IMAGE} AS run
 # host layer.
 FROM ${OPENCODE_IMAGE} AS chamber
 RUN apk add --no-cache tmux python3
+
+# `claude-base`: base of --claude chambers, both normal and headless.
+FROM docker.io/library/debian:bookworm-slim AS claude-base
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git python3 ripgrep tmux \
+    && rm -rf /var/lib/apt/lists/*
+ENV LANG=C.UTF-8

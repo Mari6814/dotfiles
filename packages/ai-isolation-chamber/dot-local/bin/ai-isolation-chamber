@@ -16,7 +16,7 @@ usage() {
   cat <<EOF
 Usage: $prog [OPTIONS] [PATH ...] [-- PODMAN_RUN_ARG ...]
 
-Run OpenCode (or, with --add-claude, Claude Code) in a Podman container.
+Run OpenCode (or, with --claude, Claude Code) in a Podman container.
 
 Chambers are built from the canonical multi-stage Containerfile that
 ships with this script in the dotfiles repo
@@ -104,6 +104,12 @@ Options:
                   example the Astral UV image). The base image must
                   provide /bin/sh. Requires --image and is mutually
                   exclusive with --containerfile and --add-claude.
+  --claude        Run Claude Code instead of OpenCode. Without --image,
+                  it is added to the 'claude-base' stage of the built-in
+                  Containerfile (Debian with git, tmux and python3, so
+                  --detach works). With --image, same as --add-claude.
+                  Mutually exclusive with --containerfile and
+                  --add-opencode.
   --add-claude    Like --add-opencode, but install Claude Code
                   $CLAUDE_VERSION (checksum verified) into --image and run
                   that. The base image must provide /bin/sh and bash or
@@ -124,6 +130,7 @@ Examples:
   $prog --gpu ~/projects/myapp
   $prog --host-gateway ~/projects/myapp
   $prog -d ~/projects/myapp
+  $prog --claude ~/projects/myapp
   $prog -c ~/projects/myapp
   $prog --stop ~/projects/myapp
   $prog -d --containerfile ~/projects/myapp/chamber/Containerfile --image myapp-chamber ~/projects/myapp
@@ -148,6 +155,7 @@ IMAGE_EXPLICIT=0
 CONTAINERFILE=""
 ADD_OPENCODE=0
 ADD_CLAUDE=0
+CLAUDE=0
 while (( $# > 0 )); do
   case "$1" in
     -h|--help)
@@ -207,6 +215,10 @@ while (( $# > 0 )); do
       ADD_OPENCODE=1
       shift
       ;;
+    --claude)
+      CLAUDE=1
+      shift
+      ;;
     --add-claude)
       ADD_CLAUDE=1
       shift
@@ -237,16 +249,21 @@ if [[ "$MODE" == "continue" || "$MODE" == "stop" ]]; then
 fi
 
 if (( IS_LAUNCH )); then
-  if (( ADD_OPENCODE && ADD_CLAUDE )); then
-    echo "Error: --add-opencode and --add-claude are mutually exclusive" >&2
+  CLAUDE_FLAG="--add-claude"
+  if (( CLAUDE )); then
+    CLAUDE_FLAG="--claude"
+  fi
+
+  if (( ADD_OPENCODE && (ADD_CLAUDE || CLAUDE) )); then
+    echo "Error: --add-opencode and $CLAUDE_FLAG are mutually exclusive" >&2
     exit 1
   fi
 
   ADD_FLAG=""
   if (( ADD_OPENCODE )); then
     ADD_FLAG="--add-opencode"
-  elif (( ADD_CLAUDE )); then
-    ADD_FLAG="--add-claude"
+  elif (( ADD_CLAUDE || CLAUDE )); then
+    ADD_FLAG="$CLAUDE_FLAG"
   fi
 
   if [[ -n "$ADD_FLAG" ]]; then
@@ -254,7 +271,8 @@ if (( IS_LAUNCH )); then
       echo "Error: $ADD_FLAG and --containerfile are mutually exclusive" >&2
       exit 1
     fi
-    if (( ! IMAGE_EXPLICIT )); then
+    # Only --claude comes with a default base image.
+    if (( ! IMAGE_EXPLICIT && ! CLAUDE )); then
       echo "Error: $ADD_FLAG requires --image" >&2
       exit 1
     fi
@@ -274,6 +292,12 @@ if (( IS_LAUNCH )); then
       esac
     done
   fi
+fi
+
+# From here on --claude is --add-claude; without --image the base image is
+# built from the built-in Containerfile below.
+if (( CLAUDE )); then
+  ADD_CLAUDE=1
 fi
 
 IMPLICIT_PWD=0
@@ -640,6 +664,12 @@ if [[ -n "$CONTAINERFILE" ]]; then
   podman build -f "$CONTAINERFILE" -t "$IMAGE" "$CONTEXT_DIR"
 elif (( ADD_OPENCODE || ADD_CLAUDE )); then
   BASE_IMAGE="$IMAGE"
+  if (( ! IMAGE_EXPLICIT )); then
+    BASE_IMAGE="localhost/chamber-claude-base"
+    echo "Building image: $BASE_IMAGE (stage: claude-base)"
+    podman build -q --target claude-base -t "$BASE_IMAGE" \
+      "$(dirname -- "$CHAMBER_CONTAINERFILE")" >/dev/null
+  fi
   OVERLAY_DIR="$SESSION_DIR/overlay"
   mkdir -p -- "$OVERLAY_DIR"
   OVERLAY_SLUG="$(printf '%s' "${BASE_IMAGE##*/}" \

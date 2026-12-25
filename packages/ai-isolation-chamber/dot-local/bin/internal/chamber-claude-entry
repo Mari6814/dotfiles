@@ -1,0 +1,11 @@
+#!/bin/sh
+# Start Claude Code, resuming the last conversation of the working directory
+# so that relaunching a chamber picks it back up. Claude keeps transcripts
+# per directory in the persistent home, and --continue fails when there is
+# none, so check before passing it.
+project="$(pwd | sed 's/[^A-Za-z0-9]/-/g')"
+if [ "$#" -eq 0 ] && grep -qs '"type":"assistant"' \
+  "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$project"/*.jsonl; then
+  exec claude --continue
+fi
+exec claude "$@"
